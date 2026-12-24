@@ -1,0 +1,20 @@
+[package]
+name = "rustfc"
+version = "0.1.0"
+edition = "2021"
+description = "RustFC - 纯 Rust + CPU 软件渲染的 FC/NES 模拟器"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+cpal = "0.15"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,23 @@
+# ── Rust 构建产物 ─────────────────────────────
+/target/
+
+# ── 项目内本地缓存与临时目录（避免往 C 盘写） ──
+/.cargo-home/
+/.tmp/
+/tmp/
+
+# ── 打包成品（可由 cargo build --release 重新生成） ──
+/dist/
+
+# ── ROM、测试日志与运行时存档（第三方素材 / 本机生成，不入库） ──
+# 来源见 README「ROM 来源与版权说明」
+roms/**/*.nes
+*.log
+*.sav
+*.state
+
+# ── 编辑器 / 系统垃圾 ─────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
