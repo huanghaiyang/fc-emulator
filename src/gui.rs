@@ -861,6 +861,20 @@ fn logical_to_keycode(k: &winit::keyboard::Key) -> Option<KeyCode> {
     }
 }
 
+/// 解码内嵌的 64×64 应用图标（assets/icon_64.png），用作窗口标题栏 / 任务栏图标。
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let bytes = include_bytes!("../assets/icon_64.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(&bytes[..]));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 fn truncate_ascii(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -900,7 +914,7 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title(APP_TITLE)
-            .with_window_icon(None)
+            .with_window_icon(load_window_icon())
             .with_inner_size(LogicalSize::new(W as u32 * self.opts.scale, H as u32 * self.opts.scale))
             .with_resizable(true);
         let window = match event_loop.create_window(attrs) {

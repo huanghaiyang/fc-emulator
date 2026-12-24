@@ -58,10 +58,11 @@ cargo test --release         # 单元测试（即时存档往返、NES2.0 头解
 - 快捷键 OSD 提示（F1 开关）、暂停/复位/全屏/变速/音量/静音/截图
 - **即时存档 / 读档**（F5 存为 `<ROM>.state`，F9 读取，包含 CPU/RAM/PPU/APU/卡带 Mapper/PRG RAM 全量状态）
 - F12 截图保存 PNG 到 `shots\` 目录
+- **应用图标**：`assets/icon.ico`（16/24/32/48/64/128/256 多尺寸）由 `build.rs` + `winresource` 嵌入 exe（资源管理器/任务栏显示），窗口用 `assets/icon_64.png` 设置标题栏图标
 
 ### 手柄输入（gilrs 0.11，热插拔）
 - Windows 下走 Windows.Gaming.Input 后端：Xbox 360 / Xbox One / Xbox Series 手柄、以及工作在 XInput 模式的第三方手柄即插即用
-- 十字键（D-Pad）与左摇杆都能操作方向（左摇杆带 0.45 死区，支持斜向）；`A(South)→A`、`B(East)→B`、`Start→START`、`Select/Back→SELECT`
+- 十字键（D-Pad）与左摇杆都能操作方向（左摇杆带 0.45 死区，支持斜向；Y 轴正值为上、负值为下）；`A(South)→A`、`B(East)→B`、`Start→START`、`Select/Back→SELECT`
 - 可与键盘同时使用（两路输入按位或合并），插拔手柄时窗口底部 OSD 提示 `PAD: <手柄名>` / `PAD DISCONNECTED`，多手柄时自动切换到仍在连接的那一只
 - ROM 选择界面同样支持手柄：十字键/左摇杆上下选择，A 或 Start 载入
 - 游戏中 **Start + Select 同时按下 = 复位**（单按 Start 不会误触发）
@@ -119,6 +120,12 @@ rustfc --debug rom.nes             无头运行后转储调色板、VRAM、CHR�
 ```
 D:\sgames\fc-emulator
 ├─ Cargo.toml / Cargo.lock
+├─ build.rs                 Windows 下用 winresource 把 assets/icon.ico 与版本信息嵌入 exe
+├─ assets\
+│  ├─ icon.ico              应用图标（16/24/32/48/64/128/256 多尺寸，嵌入 exe）
+│  ├─ icon.png              256×256 图标（预览 / 分发用）
+│  ├─ icon_64.png           64×64 图标（窗口标题栏 / 任务栏图标，include_bytes! 内嵌）
+│  └─ icon_32.png           32×32 图标
 ├─ src\
 │  ├─ cpu.rs                6502 CPU：指令译码、周期计数、NMI/IRQ
 │  ├─ ppu.rs                2C02 PPU：dot 级渲染管线
@@ -149,7 +156,8 @@ D:\sgames\fc-emulator
   - 未通过（精度边缘项）：APU 帧计数器抖动/DMC、cpu_interrupts_v2 中断延迟、instr_timing、ppu_open_bus、ppu_read_buffer、PPU VBL/NMI 周期级竞争（7 项）、cpu_dummy_reads、非官方指令 abs,X/Y
 - 实机画面：16 款开源游戏中 15 款在无头模式下渲染出正常可辨的画面（见 `shots\g_*.png`）；`filthykitchen.nes` 使用 Mapper 28（未实现），无法运行
 - GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）；F1 帮助浮层新增手柄键位且排版完整（`shots\pad_help.png`）
-- 手柄：加入 gilrs 0.11（Windows.Gaming.Input）后 release 版在**未接手柄**环境下启动/选择界面/进游戏/关闭均正常，无报错；映射与组合键逻辑有 4 项单元测试覆盖。本机未连接实体手柄，真实手柄的实机按键尚未人工验证（接上后窗口底部会提示 `PAD: <手柄名>`）
+- 应用图标：`ExtractAssociatedIcon` 从 release exe 读出 32×32 手柄图标、资源内 ProductName/FileDescription 正常；窗口标题栏截图可见新图标（`shots\icon_window.png`）
+- 手柄：加入 gilrs 0.11（Windows.Gaming.Input）后 release 版在**未接手柄**环境下启动/选择界面/进游戏/关闭均正常，无报错；映射与组合键逻辑有 4 项单元测试覆盖。左摇杆上下方向已按实机反馈修正（现为 Y 正值 = 上）；其余实体手柄按键待实机复核（接上后窗口底部会提示 `PAD: <手柄名>`）
 
 > 仓库说明：`.gitignore` 已排除 `target/`、`.cargo-home/`、`.tmp/`、`dist/` 以及 `roms/` 下的 `.nes` / 测试日志 / 存档，克隆后请按下面来源自行下载 ROM 到 `roms\games` 与 `roms\test`。
 

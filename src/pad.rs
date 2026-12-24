@@ -165,7 +165,7 @@ fn read_buttons(gp: &Gamepad<'_>) -> u8 {
     if gp.is_pressed(Button::DPadRight) {
         b |= Controller::RIGHT;
     }
-    // 左摇杆（gilrs 约定：Y 负值为上，X 正值为右）
+    // 左摇杆（实测约定：Y 正值为上、负值为下；X 正值为右）
     b |= stick_to_dirs(gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY));
     // 功能键
     if gp.is_pressed(Button::South) {
@@ -185,7 +185,7 @@ fn read_buttons(gp: &Gamepad<'_>) -> u8 {
 
 /// 把左摇杆 (x, y) 映射为方向键位（支持斜向）；未超出死区返回 0。
 ///
-/// 坐标约定同 gilrs / SDL：x 向右为正，y 向下为正（即上 = 负）。
+/// 坐标约定（按实机手柄验证）：x 向右为正，y **向上为正**（即下 = 负）。
 pub fn stick_to_dirs(x: f32, y: f32) -> u8 {
     let mut b = 0u8;
     if x <= -STICK_DEADZONE {
@@ -194,10 +194,10 @@ pub fn stick_to_dirs(x: f32, y: f32) -> u8 {
     if x >= STICK_DEADZONE {
         b |= Controller::RIGHT;
     }
-    if y <= -STICK_DEADZONE {
+    if y >= STICK_DEADZONE {
         b |= Controller::UP;
     }
-    if y >= STICK_DEADZONE {
+    if y <= -STICK_DEADZONE {
         b |= Controller::DOWN;
     }
     b
@@ -278,19 +278,21 @@ mod tests {
         // 死区内不产生方向
         assert_eq!(stick_to_dirs(0.0, 0.0), 0);
         assert_eq!(stick_to_dirs(0.3, -0.3), 0);
-        // 单方向（上 = Y 负值）
-        assert_eq!(stick_to_dirs(0.0, -1.0), Controller::UP);
-        assert_eq!(stick_to_dirs(0.0, 1.0), Controller::DOWN);
+        // 单方向（Y 正值为上、负值为下）
+        assert_eq!(stick_to_dirs(0.0, 1.0), Controller::UP);
+        assert_eq!(stick_to_dirs(0.0, -1.0), Controller::DOWN);
         assert_eq!(stick_to_dirs(-1.0, 0.0), Controller::LEFT);
         assert_eq!(stick_to_dirs(1.0, 0.0), Controller::RIGHT);
         // 斜向：右 + 上
         assert_eq!(
-            stick_to_dirs(0.8, -0.8),
+            stick_to_dirs(0.8, 0.8),
             Controller::RIGHT | Controller::UP
         );
         // 临界值
         assert_eq!(stick_to_dirs(STICK_DEADZONE, 0.0), Controller::RIGHT);
         assert_eq!(stick_to_dirs(STICK_DEADZONE - 0.01, 0.0), 0);
+        assert_eq!(stick_to_dirs(0.0, -STICK_DEADZONE), Controller::DOWN);
+        assert_eq!(stick_to_dirs(0.0, STICK_DEADZONE), Controller::UP);
     }
 
     #[test]
