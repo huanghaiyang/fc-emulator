@@ -59,6 +59,14 @@ cargo test --release         # 单元测试（即时存档往返、NES2.0 头解
 - **即时存档 / 读档**（F5 存为 `<ROM>.state`，F9 读取，包含 CPU/RAM/PPU/APU/卡带 Mapper/PRG RAM 全量状态）
 - F12 截图保存 PNG 到 `shots\` 目录
 
+### 手柄输入（gilrs 0.11，热插拔）
+- Windows 下走 Windows.Gaming.Input 后端：Xbox 360 / Xbox One / Xbox Series 手柄、以及工作在 XInput 模式的第三方手柄即插即用
+- 十字键（D-Pad）与左摇杆都能操作方向（左摇杆带 0.45 死区，支持斜向）；`A(South)→A`、`B(East)→B`、`Start→START`、`Select/Back→SELECT`
+- 可与键盘同时使用（两路输入按位或合并），插拔手柄时窗口底部 OSD 提示 `PAD: <手柄名>` / `PAD DISCONNECTED`，多手柄时自动切换到仍在连接的那一只
+- ROM 选择界面同样支持手柄：十字键/左摇杆上下选择，A 或 Start 载入
+- 游戏中 **Start + Select 同时按下 = 复位**（单按 Start 不会误触发）
+- 手柄子系统初始化失败或没有接手柄时静默退回键盘操作，不影响启动
+
 ### 命令行（调试与自动化）
 ```
 rustfc [rom.nes] [选项]            启动窗口运行游戏
@@ -70,7 +78,9 @@ rustfc --debug rom.nes             无头运行后转储调色板、VRAM、CHR�
 ```
 其他选项：`--fullscreen`、`--mute`、`--frames`、`--scale`、`-h`、`-V`。
 
-## 窗口键位
+## 键位说明
+
+**键盘键位**
 
 | 功能 | 按键 |
 | --- | --- |
@@ -90,7 +100,19 @@ rustfc --debug rom.nes             无头运行后转储调色板、VRAM、CHR�
 | 截图（存 shots\） | F12 |
 | 退出 | Esc |
 
-注：当前版本输入仅支持键盘，未接入手柄（gilrs/XInput）。
+**手柄键位**
+
+| 功能 | 手柄按键 |
+| --- | --- |
+| 十字键 | 十字键 / 左摇杆 |
+| A 键 | A（South，Xbox 的 A 键） |
+| B 键 | B（East，Xbox 的 B 键） |
+| Start | Start / Menu |
+| Select | Select / Back / View |
+| 复位 | Start + Select 同时按下 |
+| ROM 选择界面 | 十字键/左摇杆上下选择，A 或 Start 载入 |
+
+注：手柄输入基于 gilrs，Windows 后端为 Windows.Gaming.Input；仅支持 DInput 的老手柄或未经 XInput 封装的 PS 手柄可能识别不到。
 
 ## 项目结构
 
@@ -104,6 +126,7 @@ D:\sgames\fc-emulator
 │  ├─ cart.rs               iNES/NES2.0 解析与 Mapper
 │  ├─ nes.rs                主机总线：内存映射、DMA、控制器、整帧运行
 │  ├─ state.rs              即时存档序列化/反序列化
+│  ├─ pad.rs                手柄输入（gilrs）：热插拔、按键/摇杆映射、界面动作
 │  ├─ audio.rs              cpal 音频输出
 │  ├─ gui.rs                winit + softbuffer 窗口、ROM 选择界面、输入与 OSD
 │  ├─ main.rs               CLI 入口、无头运行、nestest/blargg 测试模式、截图
@@ -119,13 +142,14 @@ D:\sgames\fc-emulator
 
 ## 测试结果摘要（详见 docs\测试报告.md）
 
-- `cargo test --release`：2 / 2 通过（即时存档往返一致、NES 2.0 头解析）
+- `cargo test --release`：6 / 6 通过（即时存档往返一致、NES 2.0 头解析、手柄摇杆死区/方向映射、手柄名 ASCII 安全、选择界面边沿触发、Start+Select 复位组合键）
 - nestest：**8991 / 8991 条指令完全一致**
 - blargg / 社区测试 ROM：自动协议测试 45 项中通过 **22 项**；旧版屏幕输出测试抽查 6 项中 5 项通过
   - 通过：instr_test-v5 16 项中 15 项（仅 `07-abs_xy` 非官方指令失败）、cpu_dummy_writes、APU 长度计数/表/IRQ 标志、VBL/NMI 基础时序 3 项
   - 未通过（精度边缘项）：APU 帧计数器抖动/DMC、cpu_interrupts_v2 中断延迟、instr_timing、ppu_open_bus、ppu_read_buffer、PPU VBL/NMI 周期级竞争（7 项）、cpu_dummy_reads、非官方指令 abs,X/Y
 - 实机画面：16 款开源游戏中 15 款在无头模式下渲染出正常可辨的画面（见 `shots\g_*.png`）；`filthykitchen.nes` 使用 Mapper 28（未实现），无法运行
-- GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）
+- GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）；F1 帮助浮层新增手柄键位且排版完整（`shots\pad_help.png`）
+- 手柄：加入 gilrs 0.11（Windows.Gaming.Input）后 release 版在**未接手柄**环境下启动/选择界面/进游戏/关闭均正常，无报错；映射与组合键逻辑有 4 项单元测试覆盖。本机未连接实体手柄，真实手柄的实机按键尚未人工验证（接上后窗口底部会提示 `PAD: <手柄名>`）
 
 > 仓库说明：`.gitignore` 已排除 `target/`、`.cargo-home/`、`.tmp/`、`dist/` 以及 `roms/` 下的 `.nes` / 测试日志 / 存档，克隆后请按下面来源自行下载 ROM 到 `roms\games` 与 `roms\test`。
 
@@ -142,5 +166,6 @@ D:\sgames\fc-emulator
 - PPU VBL/NMI 在扫描线边界处的周期级竞争（nmi_on/off timing、suppression、even/odd timing）未完全对齐；`ppu_open_bus` 衰减行为未实现。
 - 非官方指令中 SYA/SXA/SHY/SHX 的"不稳定"总线行为为近似实现（instr_test 07-abs_xy 失败）。
 - cpu_interrupts_v2（CLI 延迟、NMI/BRK/IRQ/DMA 竞争）与 instr_timing 未通过，属于少数对时序极敏感的程序才会感知的差异。
-- 未实现手柄输入、联网、金手指、录像回放；Mapper 仅覆盖上述 7 种，不含 Mapper 28（Action 53，因此 `filthykitchen.nes` 无法运行）及 VRC/FME-7 等日系扩展音源芯片。
+- 未实现联网、金手指、录像回放；Mapper 仅覆盖上述 7 种，不含 Mapper 28（Action 53，因此 `filthykitchen.nes` 无法运行）及 VRC/FME-7 等日系扩展音源芯片。
+- 手柄仅映射 1P（NES 的 2P 手柄寄存器已实现但未开放映射）；仅支持 Windows.Gaming.Input 能识别的手柄（Xbox / XInput 兼容），DInput 老手柄与直连 PS 手柄可能识别不到；暂无震动与摇杆灵敏度设置。
 - 音频输出依赖默认输出设备，无声卡设备时会自动以静音方式运行（画面不受影响）。

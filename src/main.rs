@@ -141,6 +141,13 @@ fn print_help() {
   F12                 截图（保存到 shots/ 目录）
   Esc                 退出
   鼠标拖放 .nes 文件到窗口即可直接载入
+
+手柄（gilrs / XInput 兼容手柄，即插即用，可与键盘同时使用）:
+  十字键 / 左摇杆    十字键
+  A(South) / B(East) NES A / B
+  Start / Select     START / SELECT
+  Start + Select     复位
+  ROM 选择界面：十字键/左摇杆上下选择，A 或 Start 载入当前 ROM
 "#,
         APP_NAME = APP_NAME,
         APP_VERSION = APP_VERSION

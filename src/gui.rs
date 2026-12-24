@@ -2,7 +2,7 @@
 //!
 //! - 画面：256×240 帧缓冲按整数倍最近邻放大、居中，四周黑边。
 //! - 无参数启动时显示内置 ROM 选择界面（5×7 点阵字，仅 ASCII）。
-//! - 支持键盘操作、拖放 .nes、即时存档/读档、截图、全屏、音量/静音、变速、暂停。
+//! - 支持键盘与手柄操作（gilrs / XInput 兼容手柄，即插即用）、拖放 .nes、即时存档/读档、截图、全屏、音量/静音、变速、暂停。
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::audio::AudioOutput;
 use crate::cart::Cart;
 use crate::nes::{Controller, Nes};
+use crate::pad::{pad_action, Gamepads, PadAction};
 use crate::state::{load_state, save_state};
 
 const W: usize = 256;
@@ -208,6 +209,10 @@ struct App {
     last_time: Instant,
     canvas: Vec<u32>,
     held: Vec<KeyCode>,
+    /// 手柄子系统（gilrs，热插拔）
+    pad: Gamepads,
+    /// 上一帧的手柄按键位（用于选择界面与组合键的边沿检测）
+    pad_prev: u8,
     layout: Layout,
     cursor: (f64, f64),
     last_click: Option<(usize, Instant)>,
@@ -233,6 +238,8 @@ impl App {
             last_time: Instant::now(),
             canvas: vec![0u32; W * H],
             held: Vec::new(),
+            pad: Gamepads::new(),
+            pad_prev: 0,
             layout: Layout { scale: 1, x0: 0, y0: 0 },
             cursor: (0.0, 0.0),
             last_click: None,
@@ -462,12 +469,15 @@ impl App {
             " F7 / F8 : SPEED   F11 : FULLSCREEN",
             " F5 : SAVE STATE   F9 : LOAD STATE",
             " F12 : SCREENSHOT   O : ROM LIST",
+            " PAD: D-PAD / L-STICK : D-PAD",
+            " PAD: A : A   B : B   START / SELECT",
+            " PAD: START + SELECT : RESET",
             " DRAG & DROP .NES FILE TO LOAD",
             " ESC : QUIT",
         ];
-        fill_rect(&mut self.canvas, 8, 52, 240, 132, 0x00101820);
+        fill_rect(&mut self.canvas, 8, 46, 240, 158, 0x00101820);
         for (i, l) in lines.iter().enumerate() {
-            draw_text(&mut self.canvas, 14, 58 + i as i32 * 11, l, 0x00E8E8E8, 1);
+            draw_text(&mut self.canvas, 14, 52 + i as i32 * 11, l, 0x00E8E8E8, 1);
         }
     }
 
@@ -567,7 +577,8 @@ impl App {
     // ---------------- 输入 ----------------
 
     fn set_buttons(&mut self) {
-        let mut b = 0u8;
+        // 手柄与键盘同时生效：按位或合并
+        let mut b = self.pad.buttons();
         for k in &self.held {
             b |= match k {
                 KeyCode::KeyJ | KeyCode::KeyZ => Controller::A,
@@ -583,6 +594,71 @@ impl App {
         }
         if let Some(nes) = &mut self.nes {
             nes.bus.ctrl[0].buttons = b;
+        }
+    }
+
+    /// 复位当前游戏（键盘 F2 或手柄 Start+Select 组合键）。
+    fn reset_game(&mut self) {
+        if let Some(nes) = &mut self.nes {
+            nes.reset();
+            nes.bus.apu.samples.clear();
+        }
+        if let Some(a) = &self.audio {
+            a.clear();
+        }
+        self.held.clear();
+        self.set_buttons();
+        self.last_time = Instant::now();
+        self.set_osd("RESET");
+    }
+
+    /// 手柄轮询（每帧调用）：
+    /// - 热插拔提示走 OSD；
+    /// - ROM 选择界面：十字键/左摇杆上下移动，A 或 Start 载入；
+    /// - 游戏中：Start+Select 同时按下 = 复位；其余按键由 `set_buttons()` 写入 1P 手柄。
+    fn poll_gamepad(&mut self) {
+        if !self.pad.available() {
+            return;
+        }
+        let cur = self.pad.poll();
+        let mut redraw = false;
+        if let Some(msg) = self.pad.take_notice() {
+            self.set_osd(msg);
+            redraw = true;
+        }
+        match pad_action(self.nes.is_none(), cur, self.pad_prev) {
+            PadAction::MenuUp => {
+                if self.sel > 0 {
+                    self.sel -= 1;
+                    redraw = true;
+                }
+            }
+            PadAction::MenuDown => {
+                if self.sel + 1 < self.rom_list.len() {
+                    self.sel += 1;
+                    redraw = true;
+                }
+            }
+            PadAction::MenuConfirm => {
+                if let Some((_, path)) = self.rom_list.get(self.sel).cloned() {
+                    self.load_rom(&path);
+                    redraw = true;
+                }
+            }
+            PadAction::Reset => {
+                self.reset_game();
+                redraw = true;
+            }
+            PadAction::None => {}
+        }
+        if self.nes.is_some() {
+            self.set_buttons();
+        }
+        self.pad_prev = cur;
+        if redraw {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 
@@ -708,19 +784,7 @@ impl App {
             KeyCode::F1 => {
                 self.show_help = !self.show_help;
             }
-            KeyCode::F2 => {
-                if let Some(nes) = &mut self.nes {
-                    nes.reset();
-                    nes.bus.apu.samples.clear();
-                }
-                if let Some(a) = &self.audio {
-                    a.clear();
-                }
-                self.held.clear();
-                self.set_buttons();
-                self.last_time = Instant::now();
-                self.set_osd("RESET");
-            }
+            KeyCode::F2 => self.reset_game(),
             KeyCode::F3 | KeyCode::F4 => {
                 if let Some(nes) = &mut self.nes {
                     let step = 0.1f32;
@@ -951,6 +1015,8 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 每帧轮询手柄：热插拔、ROM 选择界面导航、游戏中组合键都在这里处理
+        self.poll_gamepad();
         if self.nes.is_some() {
             let period = Duration::from_secs_f64(1.0 / (60.0988 * self.speed() as f64));
             let now = Instant::now();
@@ -989,11 +1055,19 @@ impl ApplicationHandler for App {
                 }
             }
             if self.paused {
-                event_loop.set_control_flow(ControlFlow::Wait);
+                // 暂停时仍保持 60Hz 轮询，保证手柄 Start+Select 复位 / 热插拔能及时响应
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
             } else {
                 let deadline = self.last_time + period;
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
+        } else if self.pad.available() {
+            // ROM 选择界面：有手柄子系统时以约 60Hz 轮询手柄输入
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
