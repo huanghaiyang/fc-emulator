@@ -61,15 +61,22 @@ cargo test --release         # 单元测试（即时存档往返、NES2.0 头解
 - 鼠标拖放 `.nes` 文件到窗口即可载入；窗口标题显示当前 ROM 名
 - 快捷键 OSD 提示（F1 开关）、暂停/复位/全屏/变速/音量/静音/截图
 - **即时存档 / 读档**（F5 存为 `<ROM>.state`，F9 读取，包含 CPU/RAM/PPU/APU/卡带 Mapper/PRG RAM 全量状态）
+- **自动续存槽** `<ROM>.resume`：手柄 B+Select 退回 ROM 列表、或最后一支手柄断开自动退回时写入（不覆盖 F5 存档），重选同一 ROM 自动恢复后删除
 - F12 截图保存 PNG 到 `shots\` 目录
 - **应用图标**：`assets/icon.ico`（16/24/32/48/64/128/256 多尺寸）由 `build.rs` + `winresource` 嵌入 exe（资源管理器/任务栏显示），窗口用 `assets/icon_64.png` 设置标题栏图标
 
 ### 手柄输入（gilrs 0.11，热插拔）
 - Windows 下走 Windows.Gaming.Input 后端：Xbox 360 / Xbox One / Xbox Series 手柄、以及工作在 XInput 模式的第三方手柄即插即用
 - 十字键（D-Pad）与左摇杆都能操作方向（左摇杆带 0.45 死区，支持斜向；Y 轴正值为上、负值为下）；`A(South)→A`、`B(East)→B`、`Start→START`、`Select/Back→SELECT`
-- 可与键盘同时使用（两路输入按位或合并），插拔手柄时窗口底部 OSD 提示 `PAD: <手柄名>` / `PAD DISCONNECTED`，多手柄时自动切换到仍在连接的那一只
-- ROM 选择界面同样支持手柄：十字键/左摇杆上下选择，A 或 Start 载入
+- **热插拔**：游戏中 / ROM 选择界面随时可接入或拔出，每帧轮询 `Connected / Disconnected` 事件，并用 `gilrs.gamepads()` 枚举结果对账一次（事件丢失也能识别接入 / 断开）
+  - 第一支接入的手柄成为活动手柄（启动时已接好的手柄只写日志、不弹 OSD）；之后接入的只进在线列表，不抢焦点
+  - 活动手柄断开 → 自动切换到仍在连接的另一支（OSD `PAD: <新柄名>`）
+  - **最后一支手柄断开且正在游戏中 → 自动退回 ROM 选择界面**：先把当前进度写入 `<ROM>.resume` 自动续存槽（不覆盖手动 F5 的 `<ROM>.state`），光标停在刚才的 ROM 上；重新接上手柄后按 A / Start 载入同一 ROM 即自动续玩（OSD `RESUMED LAST GAME`），改选别的 ROM 则丢弃续存槽
+  - 断开时若已在 ROM 选择界面，只提示 `PAD DISCONNECTED`，键盘照常可用
+- 可与键盘同时使用（两路输入按位或合并）
+- ROM 选择界面同样支持手柄：十字键/左摇杆上下选择，A 或 Start 载入；有续存时该 ROM 下方显示 `ENTER / PAD A: RESUME LAST GAME`
 - 游戏中 **Start + Select 同时按下 = 复位**（单按 Start 不会误触发）
+- 游戏中 **B + Select 同时按下 = 退回 ROM 列表**（同样自动续存，重选该 ROM 自动续玩）
 - 手柄子系统初始化失败或没有接手柄时静默退回键盘操作，不影响启动
 
 ### 命令行（调试与自动化）
@@ -115,9 +122,11 @@ rustfc --debug rom.nes             无头运行后转储调色板、VRAM、CHR�
 | Start | Start / Menu |
 | Select | Select / Back / View |
 | 复位 | Start + Select 同时按下 |
+| 退回 ROM 列表（自动续存） | B + Select 同时按下 |
 | ROM 选择界面 | 十字键/左摇杆上下选择，A 或 Start 载入 |
+| 热插拔 | 随时接入 / 拔出；最后一支断开时自动退回 ROM 列表，重新接上按 A 即可续玩 |
 
-注：手柄输入基于 gilrs，Windows 后端为 Windows.Gaming.Input；仅支持 DInput 的老手柄或未经 XInput 封装的 PS 手柄可能识别不到。
+注：手柄输入基于 gilrs，Windows 后端为 Windows.Gaming.Input；仅支持 DInput 的老手柄或未经 XInput 封装的 PS 手柄可能识别不到。退回 ROM 列表产生的自动续存文件为 `<ROM>.resume`（一次性，读回后自动删除），与手动 F5 的 `<ROM>.state` 互不影响。
 
 ## 项目结构
 
@@ -153,15 +162,15 @@ D:\sgames\fc-emulator
 
 ## 测试结果摘要（详见 docs\测试报告.md）
 
-- `cargo test --release`：6 / 6 通过（即时存档往返一致、NES 2.0 头解析、手柄摇杆死区/方向映射、手柄名 ASCII 安全、选择界面边沿触发、Start+Select 复位组合键）
+- `cargo test --release`：11 / 11 通过（即时存档往返一致、NES 2.0 头解析、手柄摇杆死区/方向映射、手柄名 ASCII 安全、选择界面边沿触发、Start+Select 复位组合键、B+Select 退回 ROM 列表组合键、热插拔状态机 3 项、断开回退 ROM 列表并自动续存恢复的端到端测试）
 - nestest：**8991 / 8991 条指令完全一致**
 - blargg / 社区测试 ROM：**协议型测试 45 / 45 全部通过，旧版屏幕输出型测试 28 / 28 全部通过**
   - 协议型（`--test` 判定 `$6000` 状态字）：instr_test-v5 16、instr_timing 2、apu_test 8、cpu_dummy_writes_oam 1、cpu_interrupts_v2 5、oam_read 1、ppu_open_bus 1、ppu_read_buffer 1、ppu_vbl_nmi 10
   - 屏幕输出型（截图判读）：blargg_ppu_tests 5、branch_timing_tests 3、cpu_dummy_reads 1、sprite_hit_tests 11、sprite_overflow_tests 5、vbl_nmi_timing 3
 - 实机画面：16 款开源游戏 **16 / 16** 在无头模式下渲染出正常可辨的画面（见 `shots\g_*.png`）；其中 `filthykitchen.nes` 使用 Action 53（Mapper 28），已支持并验证标题画面与关卡内 HUD/精灵/滚动
-- GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）；F1 帮助浮层新增手柄键位且排版完整（`shots\pad_help.png`）
+- GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）；F1 帮助浮层 15 行手柄键位说明排版完整（`shots\pad_help.png`）
 - 应用图标：`ExtractAssociatedIcon` 从 release exe 读出 32×32 手柄图标、资源内 ProductName/FileDescription 正常；窗口标题栏截图可见新图标（`shots\icon_window.png`）
-- 手柄：加入 gilrs 0.11（Windows.Gaming.Input）后 release 版在**未接手柄**环境下启动/选择界面/进游戏/关闭均正常，无报错；映射与组合键逻辑有 4 项单元测试覆盖。左摇杆上下方向已按实机反馈修正（现为 Y 正值 = 上）；其余实体手柄按键待实机复核（接上后窗口底部会提示 `PAD: <手柄名>`）
+- 手柄：gilrs 0.11（Windows.Gaming.Input）后端；本机接入的 `HID-compliant game controller` 实测可识别（启动日志 `已连接手柄: HID-compliant game controller`，`shots\pad_smoke.png`）。热插拔状态机（接入 / 抢占 / 切换 / 断开 / 事件丢失对账）、B+Select 退回 ROM 列表、断开自动退回并自动续存恢复均有单元测试与无窗口端到端测试；拔插动作本身需人工操作实体手柄，未做自动化物理拔插（见测试报告 5.1）
 
 > 仓库说明：`.gitignore` 已排除 `target/`、`.cargo-home/`、`.tmp/`、`dist/` 以及 `roms/` 下的 `.nes` / 测试日志 / 存档，克隆后请按下面来源自行下载 ROM 到 `roms\games` 与 `roms\test`。
 

@@ -198,6 +198,8 @@ struct App {
     surf: Option<Surface<Arc<Window>, Arc<Window>>>,
     nes: Option<Nes>,
     rom_path: Option<String>,
+    /// 因手柄断开而退回 ROM 列表时，自动续存了进度的 ROM 路径；重选该 ROM 时自动读回
+    pending_resume: Option<String>,
     rom_list: Vec<(String, String)>,
     sel: usize,
     list_start: usize,
@@ -227,6 +229,7 @@ impl App {
             surf: None,
             nes: None,
             rom_path: None,
+            pending_resume: None,
             rom_list: Vec::new(),
             sel: 0,
             list_start: 0,
@@ -339,12 +342,32 @@ impl App {
         if let Some(a) = &self.audio {
             a.clear();
         }
+        // 手柄断开自动退回 ROM 列表时写的续存存档：重选同一个 ROM 则自动恢复进度
+        let mut resumed = false;
+        if self.pending_resume.as_deref().map_or(false, |p| same_rom(p, path)) {
+            let rp = resume_path(path);
+            if let Ok(data) = std::fs::read(&rp) {
+                if load_state(&mut nes, &data).is_ok() {
+                    resumed = true;
+                } else {
+                    eprintln!("[RustFC] 续存存档无效，已忽略: {}", rp);
+                }
+            }
+            let _ = std::fs::remove_file(&rp);
+        } else if let Some(old) = self.pending_resume.take() {
+            // 选了别的 ROM：清掉上一次的续存槽
+            let _ = std::fs::remove_file(resume_path(&old));
+        }
+        self.pending_resume = None;
         self.nes = Some(nes);
         self.rom_path = Some(path.to_string());
         self.paused = false;
         self.show_help = false;
         self.held.clear();
         self.last_time = Instant::now();
+        if resumed {
+            self.set_osd("RESUMED LAST GAME");
+        }
         self.update_title();
     }
 
@@ -352,6 +375,7 @@ impl App {
         self.persist_battery();
         self.nes = None;
         self.rom_path = None;
+        self.pending_resume = None;
         self.paused = false;
         self.held.clear();
         self.scan_roms();
@@ -361,6 +385,33 @@ impl App {
         self.update_title();
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    /// 退回 ROM 选择界面（游戏内手柄 B+Select，或最后一支手柄断开时自动触发）。
+    ///
+    /// 先把当前进度写入 `<ROM>.resume` 自动续存槽（不覆盖手动 F5 的 `<ROM>.state`），
+    /// 回到列表后光标停在刚才的 ROM 上；再次载入该 ROM 时自动从续存槽恢复。
+    fn back_to_roms(&mut self) {
+        let cur = self.rom_path.clone();
+        let mut saved = false;
+        if let (Some(p), Some(nes)) = (cur.as_ref(), self.nes.as_ref()) {
+            let data = save_state(nes);
+            let rp = resume_path(p);
+            match std::fs::write(&rp, &data) {
+                Ok(_) => saved = true,
+                Err(e) => eprintln!("[RustFC] 写入续存存档失败: {} ({})", rp, e),
+            }
+        }
+        self.open_chooser();
+        if let Some(p) = cur {
+            if let Some(i) = self.rom_list.iter().position(|(_, q)| same_rom(q, &p)) {
+                self.sel = i;
+                if saved {
+                    // 记列表里的路径写法（与用户随后从列表载入时传给 load_rom 的字符串一致）
+                    self.pending_resume = Some(self.rom_list[i].1.clone());
+                }
+            }
         }
     }
 
@@ -470,14 +521,15 @@ impl App {
             " F5 : SAVE STATE   F9 : LOAD STATE",
             " F12 : SCREENSHOT   O : ROM LIST",
             " PAD: D-PAD / L-STICK : D-PAD",
-            " PAD: A : A   B : B   START / SELECT",
-            " PAD: START + SELECT : RESET",
+            " PAD: A : A   B : B   START : START",
+            " PAD: SELECT:SELECT START+SELECT:RESET",
+            " PAD: B + SELECT : BACK TO ROM LIST",
             " DRAG & DROP .NES FILE TO LOAD",
             " ESC : QUIT",
         ];
-        fill_rect(&mut self.canvas, 8, 46, 240, 158, 0x00101820);
+        fill_rect(&mut self.canvas, 8, 42, 240, 172, 0x00101820);
         for (i, l) in lines.iter().enumerate() {
-            draw_text(&mut self.canvas, 14, 52 + i as i32 * 11, l, 0x00E8E8E8, 1);
+            draw_text(&mut self.canvas, 14, 48 + i as i32 * 11, l, 0x00E8E8E8, 1);
         }
     }
 
@@ -524,6 +576,22 @@ impl App {
         }
         fill_rect(&mut self.canvas, 0, 222, W as i32, 18, 0x00202838);
         draw_text(&mut self.canvas, 4, 227, "UP/DOWN: MOVE  ENTER: LOAD  ESC: QUIT", 0x0090A8B8, 1);
+        // 继续游戏提示：手柄断开自动退回 / B+Select 退回时，光标停在刚才的 ROM 上并留有自动续存
+        let resume_here = match &self.pending_resume {
+            Some(p) => self.rom_list.get(self.sel).map(|(_, q)| q == p).unwrap_or(false),
+            None => false,
+        };
+        if resume_here {
+            fill_rect(&mut self.canvas, 0, 207, W as i32, 14, 0x002A4020);
+            draw_text_centered(&mut self.canvas, 211, "ENTER / PAD A: RESUME LAST GAME", 0x00B0F0B0, 1);
+        }
+        // OSD（手柄热插拔提示等）在选择界面也要能看到
+        if let Some((msg, _)) = &self.osd {
+            let msg = msg.clone();
+            let w = text_width(&msg, 1);
+            fill_rect(&mut self.canvas, (W as i32 - w) / 2 - 4, 207, w + 8, 15, 0x00101820);
+            draw_text_centered(&mut self.canvas, 211, &msg, 0x00FFFFFF, 1);
+        }
     }
 
     // ---------------- 呈现 ----------------
@@ -613,18 +681,31 @@ impl App {
     }
 
     /// 手柄轮询（每帧调用）：
-    /// - 热插拔提示走 OSD；
+    /// - 热插拔（接入 / 切换 / 断开）提示走 OSD；
+    /// - 最后一支手柄断开且正在游戏中 → 自动续存并退回 ROM 选择界面（重选同一 ROM 可继续）；
     /// - ROM 选择界面：十字键/左摇杆上下移动，A 或 Start 载入；
-    /// - 游戏中：Start+Select 同时按下 = 复位；其余按键由 `set_buttons()` 写入 1P 手柄。
+    /// - 游戏中：Start+Select = 复位，B+Select = 退回 ROM 列表；其余按键由 `set_buttons()` 写入 1P 手柄。
     fn poll_gamepad(&mut self) {
         if !self.pad.available() {
             return;
         }
         let cur = self.pad.poll();
+        let lost = self.pad.take_lost_all();
         let mut redraw = false;
-        if let Some(msg) = self.pad.take_notice() {
+        while let Some(msg) = self.pad.take_notice() {
             self.set_osd(msg);
             redraw = true;
+        }
+        if lost {
+            if self.nes.is_some() {
+                // 最后一支手柄断开：自动退回 ROM 列表（先续存当前进度）
+                self.back_to_roms();
+                self.set_osd("PAD LOST - BACK TO ROM LIST");
+                redraw = true;
+            } else {
+                // 已在 ROM 列表：只刷新列表提示
+                redraw = true;
+            }
         }
         match pad_action(self.nes.is_none(), cur, self.pad_prev) {
             PadAction::MenuUp => {
@@ -648,6 +729,13 @@ impl App {
             PadAction::Reset => {
                 self.reset_game();
                 redraw = true;
+            }
+            PadAction::BackToRoms => {
+                if self.nes.is_some() {
+                    self.back_to_roms();
+                    self.set_osd("BACK TO ROM LIST");
+                    redraw = true;
+                }
             }
             PadAction::None => {}
         }
@@ -875,6 +963,22 @@ fn load_window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
 }
 
+/// 自动续存存档槽路径：`<ROM>.resume`（与手动 F5 的 `<ROM>.state` 分开）
+fn resume_path(rom_path: &str) -> String {
+    format!("{}.resume", rom_path)
+}
+
+/// 判断两个 ROM 路径是否指向同一个文件（兼容 `roms/games/x.nes` 与 `roms\games\x.nes` 等写法差异）
+fn same_rom(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn truncate_ascii(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1077,13 +1181,23 @@ impl ApplicationHandler for App {
                 let deadline = self.last_time + period;
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
-        } else if self.pad.available() {
-            // ROM 选择界面：有手柄子系统时以约 60Hz 轮询手柄输入
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // ROM 选择界面：OSD 过期检查 + 有手柄子系统时约 60Hz 轮询（热插拔 / 菜单导航）
+            if let Some((_, t)) = &self.osd {
+                if t.elapsed() > Duration::from_millis(1800) {
+                    self.osd = None;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            if self.pad.available() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
     }
 }
@@ -1100,4 +1214,83 @@ pub fn run(opts: GuiOptions) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("创建事件循环失败: {}", e))?;
     let mut app = App::new(opts);
     event_loop.run_app(&mut app).map_err(|e| format!("事件循环错误: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 端到端验证"手柄断开 → 回退 ROM 列表 → 重选同一 ROM 自动续存恢复"。
+    ///
+    /// 不需要窗口：App 的 ROM 载入 / 退回列表 / 续存恢复逻辑都不依赖 winit。
+    /// ROM 未入库（.gitignore），缺少时直接跳过。
+    #[test]
+    fn pad_lost_fallback_returns_to_rom_list_and_resumes() {
+        let rom = "roms/games/super-tilt-bro.nes";
+        let other = "roms/games/croom.nes";
+        if !std::path::Path::new(rom).exists() || !std::path::Path::new(other).exists() {
+            eprintln!("跳过：缺少 roms/games 下的测试 ROM");
+            return;
+        }
+        let sav = format!("{}.sav", rom);
+        let sav_existed = std::path::Path::new(&sav).exists();
+        let rp = resume_path(rom);
+        let _ = std::fs::remove_file(&rp);
+
+        let mut app = App::new(GuiOptions {
+            rom: None,
+            scale: 2,
+            fullscreen: false,
+            mute: true,
+        });
+        app.load_rom(rom);
+        {
+            let nes = app.nes.as_mut().expect("ROM 应已载入");
+            for _ in 0..180 {
+                nes.run_frame();
+            }
+        }
+        let cycles_before = app.nes.as_ref().unwrap().total_cycles;
+        let pc_before = app.nes.as_ref().unwrap().cpu.pc;
+        assert!(cycles_before > 0);
+
+        // 1) 模拟"最后一支手柄断开"：GUI 调 back_to_roms()
+        app.back_to_roms();
+        assert!(app.nes.is_none(), "应退回 ROM 选择界面");
+        assert_eq!(app.rom_path, None);
+        assert!(std::path::Path::new(&rp).exists(), "应写入自动续存存档");
+        assert!(
+            app.pending_resume
+                .as_deref()
+                .map_or(false, |p| same_rom(p, rom)),
+            "应记录待续存的 ROM"
+        );
+        assert!(
+            app.rom_list
+                .get(app.sel)
+                .map_or(false, |(_, p)| same_rom(p, rom)),
+            "光标应停在刚才的 ROM 上"
+        );
+
+        // 2) 手柄重新接入后按 A（菜单确认）：载入同一 ROM → 自动恢复进度
+        let path = app.rom_list[app.sel].1.clone();
+        app.load_rom(&path);
+        let nes = app.nes.as_ref().expect("应重新载入游戏");
+        assert_eq!(nes.total_cycles, cycles_before, "应从续存点继续");
+        assert_eq!(nes.cpu.pc, pc_before);
+        assert!(app.pending_resume.is_none());
+        assert!(!std::path::Path::new(&rp).exists(), "续存槽用后应清理");
+
+        // 3) 再次退回后改选其它 ROM：续存槽被丢弃，不套用到别的游戏
+        app.back_to_roms();
+        assert!(std::path::Path::new(&rp).exists());
+        app.load_rom(other);
+        assert!(app.pending_resume.is_none());
+        assert!(!std::path::Path::new(&rp).exists(), "改选其它 ROM 时应清理旧续存槽");
+        drop(app);
+
+        if !sav_existed {
+            let _ = std::fs::remove_file(&sav);
+        }
+    }
 }

@@ -2,7 +2,8 @@
 //!
 //! - 方向：十字键（D-Pad）或左摇杆（带死区，支持斜向）
 //! - 按键：A(South)=A、B(East)=B、Start=START、Select/Back=SELECT
-//! - 支持热插拔：接入/拔出时更新当前活动手柄并返回一条 OSD 提示
+//! - **热插拔**：游戏中 / ROM 选择界面随时接入或拔出；多手柄时自动切换活动手柄并给出 OSD 提示
+//! - 热插拔逻辑拆成不依赖 gilrs 的纯状态机 [`PadCore`]（可单测），gilrs 只负责产生事件与读按键
 //! - 输出与 [`crate::nes::Controller`] 相同的按键位，可与键盘同时使用（按位或合并）
 
 use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs};
@@ -12,54 +13,182 @@ use crate::nes::Controller;
 /// 左摇杆死区：分量绝对值达到该值即视为方向按下
 pub const STICK_DEADZONE: f32 = 0.45;
 
-/// 手柄子系统状态
+/// 手柄热插拔提示（由 [`PadCore`] 产生，[`Gamepads`] 转成 OSD 文本）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PadNotice {
+    /// 第一支手柄接入并成为活动手柄
+    Connected(String),
+    /// 活动手柄断开后自动切换到另一支仍在连接的手柄（参数为新活动手柄名）
+    Switched(String),
+    /// 最后一支手柄断开，当前已无可用手柄
+    Disconnected,
+}
+
+/// 纯逻辑的手柄热插拔状态机（不依赖 gilrs，可单测）。
+///
+/// 规则：
+/// - 按接入顺序记录所有在线手柄；当前没有活动手柄时，新接入的（或最早接入的）成为 **活动手柄**，
+///   游戏只读活动手柄的按键；
+/// - 活动手柄断开 → 自动切换到剩余手柄中最早接入的一支（[`PadNotice::Switched`]），
+///   若已无剩余手柄则产生 [`PadNotice::Disconnected`] 并置位 `lost_all`；
+/// - 非活动手柄的接入 / 断开只更新在线列表，不打扰游戏、不产生提示。
+#[derive(Debug, Default)]
+pub struct PadCore<Id: Copy + Eq> {
+    /// 已连接手柄：(id, 名称)，按接入顺序
+    pads: Vec<(Id, String)>,
+    /// 当前活动手柄
+    active: Option<Id>,
+    /// 尚未被消费的提示
+    notices: Vec<PadNotice>,
+    /// 自上次消费以来是否发生过"最后一支手柄断开"
+    lost_all: bool,
+}
+
+impl<Id: Copy + Eq> PadCore<Id> {
+    pub fn new() -> Self {
+        Self {
+            pads: Vec::new(),
+            active: None,
+            notices: Vec::new(),
+            lost_all: false,
+        }
+    }
+
+    /// 手柄接入；当它成为活动手柄时返回对应提示。
+    pub fn on_connected(&mut self, id: Id, name: String) -> Option<PadNotice> {
+        if self.pads.iter().any(|(i, _)| *i == id) {
+            return None; // 重复的 Connected 事件
+        }
+        self.pads.push((id, name.clone()));
+        if self.active.is_none() {
+            self.active = Some(id);
+            let n = PadNotice::Connected(name);
+            self.notices.push(n.clone());
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    /// 手柄断开；当断开的是活动手柄时返回对应提示。
+    pub fn on_disconnected(&mut self, id: Id) -> Option<PadNotice> {
+        let before = self.pads.len();
+        self.pads.retain(|(i, _)| *i != id);
+        if before == self.pads.len() || self.active != Some(id) {
+            return None; // 未知手柄，或断开的不是活动手柄
+        }
+        let n = match self.pads.first() {
+            Some((next, name)) => {
+                self.active = Some(*next);
+                PadNotice::Switched(name.clone())
+            }
+            None => {
+                self.active = None;
+                self.lost_all = true;
+                PadNotice::Disconnected
+            }
+        };
+        self.notices.push(n.clone());
+        Some(n)
+    }
+
+    /// 用当前枚举到的在线手柄列表校正状态机（兜底：事件丢失时仍能识别接入 / 断开）。
+    ///
+    /// 先处理新接入、再处理掉线：同一轮里"活动手柄拔掉 + 另一支已插上"会得到一条
+    /// [`PadNotice::Switched`]，而不是先 Disconnected 再 Connected。
+    pub fn sync(&mut self, online: &[(Id, String)]) {
+        for (id, name) in online {
+            if !self.is_connected(*id) {
+                self.on_connected(*id, name.clone());
+            }
+        }
+        let gone: Vec<Id> = self
+            .pads
+            .iter()
+            .map(|(i, _)| *i)
+            .filter(|i| !online.iter().any(|(j, _)| j == i))
+            .collect();
+        for id in gone {
+            self.on_disconnected(id);
+        }
+    }
+
+    pub fn active(&self) -> Option<Id> {
+        self.active
+    }
+
+    /// 当前活动手柄的名称
+    pub fn active_name(&self) -> Option<&str> {
+        let a = self.active?;
+        self.pads.iter().find(|(i, _)| *i == a).map(|(_, n)| n.as_str())
+    }
+
+    pub fn is_connected(&self, id: Id) -> bool {
+        self.pads.iter().any(|(i, _)| *i == id)
+    }
+
+    /// 取走全部待展示提示
+    pub fn take_notices(&mut self) -> Vec<PadNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// 取走"最后一支手柄已断开"标志（自上次调用以来是否发生）
+    pub fn take_lost_all(&mut self) -> bool {
+        std::mem::replace(&mut self.lost_all, false)
+    }
+}
+
+/// 手柄子系统：gilrs 事件循环 + [`PadCore`] 状态机
 pub struct Gamepads {
     /// 初始化失败时为 None（仅键盘运行）
     gilrs: Option<Gilrs>,
-    /// 当前活动手柄（多手柄时取第一个接入的）
-    active: Option<GamepadId>,
+    core: PadCore<GamepadId>,
     /// 最近一次 poll 得到的按键位
     buttons: u8,
     /// 待展示给 OSD 的连接/断开提示（仅 ASCII）
-    notice: Option<String>,
+    pending: Vec<String>,
+    /// 自上次 take_lost_all 以来是否发生过"最后一支手柄断开"
+    lost_all: bool,
 }
 
 impl Gamepads {
     pub fn new() -> Self {
         let mut s = Self {
             gilrs: None,
-            active: None,
+            core: PadCore::new(),
             buttons: 0,
-            notice: None,
+            pending: Vec::new(),
+            lost_all: false,
         };
         match Gilrs::new() {
             Ok(mut gilrs) => {
-                // 先排空初始化期间积压的事件（已连接的手柄会在这里产生 Connected）
+                // 先把初始化期间积压的事件灌进状态机
+                let mut events = Vec::new();
                 while let Some(ev) = gilrs.next_event() {
+                    events.push(ev);
+                }
+                for ev in events {
                     match ev.event {
                         EventType::Connected => {
-                            if s.active.is_none() {
-                                s.active = Some(ev.id);
-                            }
+                            let name = pad_name(&gilrs, ev.id);
+                            s.core.on_connected(ev.id, name);
                         }
                         EventType::Disconnected => {
-                            if s.active == Some(ev.id) {
-                                s.active = None;
-                            }
+                            s.core.on_disconnected(ev.id);
                         }
                         _ => {}
                     }
                 }
-                if s.active.is_none() {
-                    s.active = gilrs.gamepads().next().map(|(id, _)| id);
-                }
-                if let Some(id) = s.active {
-                    if let Some(gp) = gilrs.connected_gamepad(id) {
-                        let msg = format!("PAD: {}", sanitize_name(gp.name()));
-                        eprintln!("[RustFC] 已连接手柄: {}", gp.name());
-                        s.notice = Some(msg);
+                // 再枚举一次已连接手柄做对账（部分后端不会为启动前已接入的手柄补发 Connected）
+                let online = online_pads(&gilrs);
+                s.core.sync(&online);
+                // 启动时已接好的手柄不弹 OSD（只在启动日志里说明）
+                for n in s.core.take_notices() {
+                    if let PadNotice::Connected(name) = n {
+                        eprintln!("[RustFC] 已连接手柄: {}", name);
                     }
                 }
+                s.core.take_lost_all();
                 s.gilrs = Some(gilrs);
             }
             Err(e) => {
@@ -69,57 +198,54 @@ impl Gamepads {
         s
     }
 
-    /// 每帧调用：处理连接/断开事件并刷新按键位，返回本帧手柄按键（Controller::* 组合）。
+    /// 每帧调用：处理连接/断开事件、对账在线手柄并刷新按键位，返回本帧手柄按键（Controller::* 组合）。
     pub fn poll(&mut self) -> u8 {
         let Some(gilrs) = self.gilrs.as_mut() else {
             self.buttons = 0;
             return 0;
         };
+        // 1) 消费 gilrs 事件
         while let Some(ev) = gilrs.next_event() {
             match ev.event {
                 EventType::Connected => {
-                    let cur_valid = self
-                        .active
-                        .map(|id| gilrs.connected_gamepad(id).is_some())
-                        .unwrap_or(false);
-                    if !cur_valid {
-                        self.active = Some(ev.id);
-                    }
-                    // 只有"成为活动手柄"时才提示，避免多手柄同时接入时刷屏
-                    if self.active == Some(ev.id) {
-                        if let Some(gp) = gilrs.connected_gamepad(ev.id) {
-                            eprintln!("[RustFC] 已连接手柄: {}", gp.name());
-                            self.notice = Some(format!("PAD: {}", sanitize_name(gp.name())));
-                        }
-                    }
+                    let name = pad_name(gilrs, ev.id);
+                    self.core.on_connected(ev.id, name);
                 }
                 EventType::Disconnected => {
-                    if self.active == Some(ev.id) {
-                        // 当前手柄断开：自动切换到其它仍在连接的手柄
-                        self.active = gilrs.gamepads().next().map(|(id, _)| id);
-                        self.notice = Some(match self.active {
-                            Some(_) => "PAD SWITCHED".to_string(),
-                            None => "PAD DISCONNECTED".to_string(),
-                        });
-                        eprintln!(
-                            "[RustFC] 手柄已断开: {}",
-                            if self.active.is_some() { "已切换到其它手柄" } else { "无剩余手柄" }
-                        );
-                    }
+                    self.core.on_disconnected(ev.id);
                 }
                 _ => {}
             }
         }
-        // 兜底：active 失效或为空时，从当前已连接列表里挑一个
-        let active_valid = self
-            .active
-            .map(|id| gilrs.connected_gamepad(id).is_some())
-            .unwrap_or(false);
-        if !active_valid {
-            self.active = gilrs.gamepads().next().map(|(id, _)| id);
+        // 2) 枚举在线手柄对账（事件丢失时也能识别接入 / 断开；重复事件由状态机去重）
+        let online = online_pads(gilrs);
+        self.core.sync(&online);
+
+        // 3) 提示转 OSD 文本 + 日志
+        for n in self.core.take_notices() {
+            match n {
+                PadNotice::Connected(name) => {
+                    eprintln!("[RustFC] 已连接手柄: {}", name);
+                    self.pending.push(format!("PAD: {}", sanitize_name(&name)));
+                }
+                PadNotice::Switched(name) => {
+                    eprintln!("[RustFC] 活动手柄已切换: {}", name);
+                    self.pending.push(format!("PAD: {}", sanitize_name(&name)));
+                }
+                PadNotice::Disconnected => {
+                    eprintln!("[RustFC] 最后一支手柄已断开，回退键盘");
+                    self.pending.push("PAD DISCONNECTED".to_string());
+                }
+            }
         }
+        if self.core.take_lost_all() {
+            self.lost_all = true;
+        }
+
+        // 4) 读取活动手柄按键
         self.buttons = self
-            .active
+            .core
+            .active()
             .and_then(|id| gilrs.connected_gamepad(id))
             .map(|gp| read_buttons(&gp))
             .unwrap_or(0);
@@ -138,15 +264,37 @@ impl Gamepads {
 
     /// 当前活动手柄名称
     pub fn active_name(&self) -> Option<String> {
-        let gilrs = self.gilrs.as_ref()?;
-        let id = self.active?;
-        gilrs.connected_gamepad(id).map(|gp| gp.name().to_string())
+        self.core.active_name().map(|s| s.to_string())
     }
 
-    /// 取走连接/断开提示（供 OSD 展示）
+    /// 取走一条连接/断开提示（供 OSD 展示），按发生顺序返回
     pub fn take_notice(&mut self) -> Option<String> {
-        self.notice.take()
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
     }
+
+    /// 自上次调用以来是否发生过"最后一支手柄断开"（GUI 据此回退到 ROM 列表）
+    pub fn take_lost_all(&mut self) -> bool {
+        std::mem::replace(&mut self.lost_all, false)
+    }
+}
+
+fn pad_name(gilrs: &Gilrs, id: GamepadId) -> String {
+    gilrs
+        .connected_gamepad(id)
+        .map(|g| g.name().to_string())
+        .unwrap_or_else(|| "GAMEPAD".to_string())
+}
+
+/// 当前 gilrs 认为在线的全部手柄（按接入顺序）
+fn online_pads(gilrs: &Gilrs) -> Vec<(GamepadId, String)> {
+    gilrs
+        .gamepads()
+        .map(|(id, gp)| (id, gp.name().to_string()))
+        .collect()
 }
 
 /// 读取一个 gilrs 手柄的当前状态，映射为 FC 手柄按键位。
@@ -215,12 +363,14 @@ pub enum PadAction {
     MenuConfirm,
     /// 游戏中：Start + Select 组合键 → 复位
     Reset,
+    /// 游戏中：B + Select 组合键 → 退回 ROM 选择界面（自动续存当前进度）
+    BackToRoms,
 }
 
 /// 根据本帧/上一帧按键位推导手柄应触发的界面动作。
 ///
 /// - 选择界面：全部边沿触发（防止按住连发）；上/下移动，A 或 Start 确认
-/// - 游戏中：仅 Start+Select "同时按下"的瞬间触发一次复位
+/// - 游戏中：仅组合键"同时按下"的瞬间触发一次——Start+Select 复位、B+Select 退回 ROM 列表
 pub fn pad_action(menu: bool, cur: u8, prev: u8) -> PadAction {
     if menu {
         let pressed = cur & !prev;
@@ -234,12 +384,15 @@ pub fn pad_action(menu: bool, cur: u8, prev: u8) -> PadAction {
             PadAction::None
         }
     } else {
-        let mask = Controller::START | Controller::SELECT;
-        if cur & mask == mask && prev & mask != mask {
-            PadAction::Reset
-        } else {
-            PadAction::None
+        let reset_mask = Controller::START | Controller::SELECT;
+        if cur & reset_mask == reset_mask && prev & reset_mask != reset_mask {
+            return PadAction::Reset;
         }
+        let back_mask = Controller::B | Controller::SELECT;
+        if cur & back_mask == back_mask && prev & back_mask != back_mask {
+            return PadAction::BackToRoms;
+        }
+        PadAction::None
     }
 }
 
@@ -319,8 +472,12 @@ mod tests {
             pad_action(true, Controller::START, 0),
             PadAction::MenuConfirm
         );
-        // B 键在选择界面不触发任何动作
+        // B / B+Select 在选择界面不触发任何动作
         assert_eq!(pad_action(true, Controller::B, 0), PadAction::None);
+        assert_eq!(
+            pad_action(true, Controller::B | Controller::SELECT, 0),
+            PadAction::None
+        );
     }
 
     #[test]
@@ -338,5 +495,104 @@ mod tests {
         assert_eq!(pad_action(false, combo, combo), PadAction::None);
         // 松开后再次同时按下可再次触发
         assert_eq!(pad_action(false, combo, 0), PadAction::Reset);
+    }
+
+    #[test]
+    fn b_plus_select_returns_to_rom_list_once() {
+        let combo = Controller::B | Controller::SELECT;
+        // 单按 B / Select 不触发
+        assert_eq!(pad_action(false, Controller::B, 0), PadAction::None);
+        assert_eq!(pad_action(false, Controller::SELECT, 0), PadAction::None);
+        // 先 Select 后补 B → 进入组合态瞬间触发一次
+        assert_eq!(
+            pad_action(false, combo, Controller::SELECT),
+            PadAction::BackToRoms
+        );
+        assert_eq!(
+            pad_action(false, combo, Controller::B),
+            PadAction::BackToRoms
+        );
+        // 按住不放不重复触发
+        assert_eq!(pad_action(false, combo, combo), PadAction::None);
+        // Start+Select 仍是复位，不会被当成返回
+        assert_eq!(
+            pad_action(false, Controller::START | Controller::SELECT, 0),
+            PadAction::Reset
+        );
+    }
+
+    #[test]
+    fn hotplug_first_pad_becomes_active_and_others_wait() {
+        let mut c = PadCore::<u32>::new();
+        assert_eq!(
+            c.on_connected(1, "XBOX PAD".into()),
+            Some(PadNotice::Connected("XBOX PAD".into()))
+        );
+        assert_eq!(c.active(), Some(1));
+        assert_eq!(c.active_name(), Some("XBOX PAD"));
+        // 重复的 Connected 事件被忽略
+        assert_eq!(c.on_connected(1, "XBOX PAD".into()), None);
+        // 第二支接入：只进在线列表，不抢活动手柄、不产生提示
+        assert_eq!(c.on_connected(2, "PS PAD".into()), None);
+        assert_eq!(c.active(), Some(1));
+        assert!(c.is_connected(2));
+        assert_eq!(c.take_notices().len(), 1);
+        // 非活动手柄断开：不影响游戏
+        assert_eq!(c.on_disconnected(2), None);
+        assert_eq!(c.active(), Some(1));
+        assert!(!c.take_lost_all());
+    }
+
+    #[test]
+    fn hotplug_disconnect_switches_then_lost_all() {
+        let mut c = PadCore::<u32>::new();
+        c.on_connected(1, "PAD A".into());
+        c.on_connected(2, "PAD B".into());
+        c.on_connected(3, "PAD C".into());
+        let _ = c.take_notices();
+        // 活动手柄 1 断开 → 切到最早接入的剩余手柄 2
+        assert_eq!(
+            c.on_disconnected(1),
+            Some(PadNotice::Switched("PAD B".into()))
+        );
+        assert_eq!(c.active(), Some(2));
+        assert!(!c.take_lost_all());
+        // 再断开 2 → 切到 3
+        assert_eq!(
+            c.on_disconnected(2),
+            Some(PadNotice::Switched("PAD C".into()))
+        );
+        assert_eq!(c.active(), Some(3));
+        // 最后一支断开 → Disconnected，并置位 lost_all
+        assert_eq!(c.on_disconnected(3), Some(PadNotice::Disconnected));
+        assert_eq!(c.active(), None);
+        assert!(c.take_lost_all());
+        assert!(!c.take_lost_all());
+        // 断开后重新接入 → 重新成为活动手柄
+        assert_eq!(
+            c.on_connected(7, "PAD NEW".into()),
+            Some(PadNotice::Connected("PAD NEW".into()))
+        );
+        assert_eq!(c.active(), Some(7));
+    }
+
+    #[test]
+    fn hotplug_sync_reconciles_missed_events() {
+        let mut c = PadCore::<u32>::new();
+        c.on_connected(1, "PAD A".into());
+        let _ = c.take_notices();
+        // 事件丢失：1 已拔掉、2 已插上，但状态机只见过 1
+        c.sync(&[(2, "PAD B".into())]);
+        assert_eq!(c.active(), Some(2));
+        assert!(!c.is_connected(1));
+        assert_eq!(c.take_notices(), vec![PadNotice::Switched("PAD B".into())]);
+        // 对账结果与状态一致时不再产生任何提示
+        c.sync(&[(2, "PAD B".into())]);
+        assert!(c.take_notices().is_empty());
+        assert!(!c.take_lost_all());
+        // 全部掉线也能由对账发现
+        c.sync(&[]);
+        assert_eq!(c.active(), None);
+        assert!(c.take_lost_all());
     }
 }
