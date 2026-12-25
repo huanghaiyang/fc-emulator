@@ -1,4 +1,4 @@
-//! iNES 卡带解析与 Mapper 实现：NROM(0) / MMC1(1) / UxROM(2) / CNROM(3) / MMC3(4) / AxROM(7)。
+//! iNES 卡带解析与 Mapper 实现：NROM(0) / MMC1(1) / UxROM(2) / CNROM(3) / MMC3(4) / AxROM(7) / Action 53(28) / UNROM-512(30)。
 
 pub const MIRROR_H: u8 = 0;
 pub const MIRROR_V: u8 = 1;
@@ -47,6 +47,18 @@ pub struct Cart {
     // Mapper 30 (UNROM-512) 简化支持
     pub m30_prg: u8,
     pub m30_chr: u8,
+
+    // Mapper 28 (Action 53, 多合一双模卡带)
+    /// $5000 寄存器选择：{D7, D0} → 0=$00 CHR 银行 / 1=$01 内层银行 / 2=$80 模式 / 3=$81 外层银行
+    pub m28_sel: u8,
+    /// $00：CHR RAM A14-A13
+    pub m28_chr: u8,
+    /// $01：内层 PRG 银行（低 4 位）
+    pub m28_inner: u8,
+    /// $80：SS(5:4) PRG 外层 bank 尺寸 / PP(3:2) 模式 / MM(1:0) 镜像
+    pub m28_mode: u8,
+    /// $81：外层 PRG 银行（低 6 位，对应 A20-A15）
+    pub m28_outer: u8,
 }
 
 impl Cart {
@@ -108,12 +120,14 @@ impl Cart {
         offset = prg_end;
         let chr_ram = chr_size == 0;
         let chr = if chr_ram {
-            // 大多数 CHR RAM 卡带为 8KB；对 MMC3 等仍按 8KB 处理
-            let mut ram = vec![0u8; 0x2000];
+            // 大多数 CHR RAM 卡带为 8KB；Action 53 支持 32KB CHR RAM（CHR 银行 A14-A13）
+            let mut ram = vec![0u8; if mapper == 28 { 0x8000 } else { 0x2000 }];
             // 部分 NES 2.0 会声明更大的 CHR RAM
             if is_nes2 && chr_ram_shift != 0 {
                 let ram_size = (64usize << chr_ram_shift).min(0x20000);
-                ram = vec![0u8; ram_size.max(0x2000)];
+                if ram_size > ram.len() {
+                    ram.resize(ram_size, 0);
+                }
             }
             ram
         } else {
@@ -154,6 +168,11 @@ impl Cart {
             m3: Mmc3::default(),
             m30_prg: 0,
             m30_chr: 0,
+            m28_sel: 0,
+            m28_chr: 0,
+            m28_inner: 0,
+            m28_mode: 0,
+            m28_outer: 0x3F,
         };
         cart.reset();
         Ok(cart)
@@ -170,6 +189,24 @@ impl Cart {
         self.m3 = Mmc3::default();
         self.m30_prg = 0;
         self.m30_chr = 0;
+        self.m28_sel = 0;
+        self.m28_chr = 0;
+        self.m28_inner = 0;
+        self.m28_mode = 0;
+        self.m28_outer = 0x3F;
+        if self.mapper == 28 {
+            self.m28_update_mirroring();
+        }
+    }
+
+    /// Mapper 28：按模式寄存器 MM 位更新镜像（0/1=单屏低/高，2=垂直，3=水平）
+    fn m28_update_mirroring(&mut self) {
+        self.mirroring = match self.m28_mode & 3 {
+            0 => MIRROR_S0,
+            1 => MIRROR_S1,
+            2 => MIRROR_V,
+            _ => MIRROR_H,
+        };
     }
 
     pub fn prg_banks_16k(&self) -> usize {
@@ -193,6 +230,12 @@ impl Cart {
 
     pub fn cpu_write(&mut self, addr: u16, val: u8) {
         match addr {
+            0x5000..=0x5FFF => {
+                // Mapper 28 (Action 53)：$5000 寄存器选择 {D7, D0}
+                if self.mapper == 28 {
+                    self.m28_sel = ((val & 0x80) >> 6) | (val & 0x01);
+                }
+            }
             0x6000..=0x7FFF => {
                 let i = (addr - 0x6000) as usize % self.prg_ram.len();
                 self.prg_ram[i] = val;
@@ -293,6 +336,29 @@ impl Cart {
                 };
                 bank * 0x4000 + (addr as usize & 0x3FFF)
             }
+            28 => {
+                // Action 53：按 $80 模式寄存器计算 16KB 银行号（参考 NESdev 官方 Verilog）
+                let a14 = ((addr >> 14) & 1) as usize;
+                let size = ((self.m28_mode >> 4) & 3) as usize; // 外层 bank 粒度：0=32K 1=64K 2=128K 3=256K
+                let prg_mode = (self.m28_mode >> 2) & 3;
+                let inner = (self.m28_inner & 0x0F) as usize;
+                let outer = (self.m28_outer & 0x3F) as usize;
+                let bank16 = if prg_mode < 2 {
+                    // BNROM / AOROM 兼容：32KB 切换
+                    ((outer >> size) << (size + 1)) | ((inner & ((1 << size) - 1)) << 1) | a14
+                } else {
+                    let switchable = if prg_mode == 2 { a14 == 1 } else { a14 == 0 };
+                    if switchable {
+                        // UNROM 兼容：16KB 切换
+                        ((outer >> size) << (size + 1)) | (inner & ((1 << (size + 1)) - 1))
+                    } else {
+                        // 固定半区：按 32KB 外层 bank 取（外层位直通）
+                        (outer << 1) | a14
+                    }
+                };
+                let cnt = self.prg_banks_16k();
+                (bank16 % cnt) * 0x4000 + (addr as usize & 0x3FFF)
+            }
             _ => addr as usize - 0x8000,
         };
         rom[off % len]
@@ -387,6 +453,27 @@ impl Cart {
                     // 关掉 PRG RAM
                 }
             }
+            28 => {
+                // Action 53：$5000-$5FFF 选寄存器，$8000-$FFFF 写值（无总线冲突）
+                match self.m28_sel & 3 {
+                    0 => {
+                        self.m28_chr = val & 0x03;
+                        // 单屏镜像模式下 D4 改写 mode 的 bit0
+                        if self.m28_mode & 0x02 == 0 {
+                            self.m28_mode = (self.m28_mode & !0x01) | ((val >> 4) & 1);
+                        }
+                    }
+                    1 => {
+                        self.m28_inner = val & 0x0F;
+                        if self.m28_mode & 0x02 == 0 {
+                            self.m28_mode = (self.m28_mode & !0x01) | ((val >> 4) & 1);
+                        }
+                    }
+                    2 => self.m28_mode = val & 0x3F,
+                    _ => self.m28_outer = val & 0x3F,
+                }
+                self.m28_update_mirroring();
+            }
             _ => {}
         }
     }
@@ -469,6 +556,12 @@ impl Cart {
                 let base = ((self.m30_chr as usize) % banks8k) * 0x2000;
                 (base + addr as usize) % chr_len
             }
+            28 => {
+                // Action 53：CHR RAM A14-A13 由 $00 寄存器选择（8KB 分 bank）
+                let chr_len = self.chr.len();
+                let banks8k = (chr_len / 0x2000).max(1);
+                ((self.m28_chr as usize % banks8k) * 0x2000 + addr as usize) % chr_len
+            }
             _ => addr as usize,
         };
         let len = self.chr.len();
@@ -528,6 +621,10 @@ impl Cart {
                 let banks8k = (len / 0x2000).max(1);
                 ((self.m30_chr as usize) % banks8k) * 0x2000 + addr as usize
             }
+            28 => {
+                let banks8k = (len / 0x2000).max(1);
+                ((self.m28_chr as usize % banks8k) * 0x2000 + addr as usize) % len
+            }
             _ => addr as usize,
         };
         self.chr[off % len] = val;
@@ -547,6 +644,7 @@ impl Cart {
             3 => "CNROM",
             4 => "MMC3",
             7 => "AxROM",
+            28 => "Action 53",
             30 => "UNROM-512",
             _ => "未知",
         }

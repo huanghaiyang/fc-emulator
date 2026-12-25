@@ -232,7 +232,8 @@ fn headless_run(args: &Args) -> i32 {
     let mut cycles = 0u64;
     let mut frames = args.frames.max(1);
     if args.blargg {
-        frames = 1200; // 最多跑 20 秒虚拟时间
+        // 最多跑 60 秒虚拟时间（ppu_read_buffer 等长测试需要超过 1200 帧）
+        frames = args.frames.max(3600);
     }
     let mut done_frame = 0u32;
     let mut blargg_inited = false;
@@ -395,6 +396,7 @@ fn nestest_run(args: &Args) -> i32 {
     nes.cpu.p = 0x24;
     nes.cpu.cycles = 7;
     nes.cpu.nmi_pending = false;
+    nes.cpu.irq_pending = false;
     nes.cpu.irq_line = false;
     nes.bus.ppu.reset();
     nes.bus.apu.reset();

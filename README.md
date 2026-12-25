@@ -30,24 +30,28 @@ cargo test --release         # 单元测试（即时存档往返、NES2.0 头解
 ### CPU（Ricoh 2A03，6502 内核）
 - 全部官方指令 + 常用非官方指令（SLO/RLA/SRE/RRA/SAX/LAX/DCP/ISC/ANC/ALR/ARR/AXS/USB/AHB 等）
 - 指令级周期精确：页跨越、分支跳转、RMW 读-改-写、栈操作等额外周期均按总线访问顺序计入
-- NMI / IRQ / BRK / RESET 中断序列；中断采样延迟（指令最后一个周期到来的 NMI 延迟一条指令响应）
-- OAM DMA（513/514 周期暂停）、控制器移位寄存器读取（0x4016/0x4017 两路；GUI 仅映射 1P）
+- NMI / IRQ / BRK / RESET 中断序列；中断轮询（poll）逐周期采样，NMI/IRQ 边沿延迟、CLI/SEI/PLP 延迟与分支延迟对 IRQ 的影响、BRK 与 NMI 抢占均与真机一致
+- OAM DMA（513/514 周期暂停）、DMC DMA、控制器移位寄存器读取（0x4016/0x4017 两路；GUI 仅映射 1P）
 - **nestest 黄金日志逐指令比对：8991 / 8991 条全部一致（PC/A/X/Y/P/SP/CYC）**
 
 ### PPU（2C02，逐点 dot 级仿真）
 - 完整寄存器与 Loopy 滚动（v/t/x/w、粗/细 X 滚动、粗/细 Y 滚动）、背景取指移位管线
 - 8×8 与 8×16 精灵、精灵水平/垂直翻转、优先级、左 8 像素裁剪、调色板镜像
-- Sprite 0 命中（含 x=255 屏蔽）、精灵溢出、VBlank/NMI、奇数帧跳点
-- 背景与精灵逐点优先级混合，输出 256×240 RGBA 帧缓冲；灰度/强调色位、PPU 调色板
+- **逐点（dot 1..256）精灵求值状态机**：含第二 OAM 清零、Y 范围比较、满 8 个后的溢出 bug（错位 Y 字节）与溢出标志置位时机
+- Sprite 0 命中（含 x=255 屏蔽）、精灵溢出、VBlank/NMI 逐点竞争（读 $2002 取消、写 $2000/$2001 逐点生效、NMI 上升沿延迟锁存）、奇数帧跳点（含渲染开关在 CPU 周期中途生效的时序）
+- $2002 开放总线衰减、$2007 读缓冲、上电调色板按真机实测表初始化（`09 01 00 01 …`，blargg `power_up_palette` 通过）、灰度/强调色位、PPU 调色板
+- 背景与精灵逐点优先级混合，输出 256×240 RGBA 帧缓冲
 
 ### APU（2A03 音频）与音频输出
 - 脉冲波 ×2（占空比、包络、扫频、长度计数）、三角波、噪声（短/长模式）、DMC（采样播放）
-- 帧计数器（4/5 步模式、IRQ 标志）、长度表与长度计数、扫频静音
+- 帧计数器（4/5 步模式、IRQ 标志、$4017 写复位延迟的奇偶相位）、长度表与长度计数、扫频静音
+- 帧 IRQ 输出相对 CPU 采样延后 1 个周期（φ2 内 APU 晚于 CPU 采样置位）
 - 逐 CPU 周期推进，线性插值重采样到 44.1 kHz 立体声，cpal 环形缓冲输出；支持音量调节与静音
 
 ### 卡带与 Mapper
 - iNES 与 NES 2.0 头部解析（含 512 字节 trainer、PRG/CHR RAM 大小扩展）
-- Mapper：**NROM(0)、MMC1(1)、UxROM(2)、CNROM(3)、MMC3(4)、AxROM(7)、UNROM-512(30)**
+- Mapper：**NROM(0)、MMC1(1)、UxROM(2)、CNROM(3)、MMC3(4)、AxROM(7)、Action 53(28)、UNROM-512(30)**
+- Action 53：$5000 寄存器选择（$00 CHR / $01 内层 / $80 模式 / $81 外层）、BNROM/UNROM 两种 PRG 模式与 32/64/128/256K 外层粒度、单屏/横/竖镜像切换、32KB CHR RAM 切换
 - 水平/垂直/单屏/四屏镜像；PRG RAM + 电池存档（带电池标志的卡带在退出/切换 ROM 时写回 `<ROM>.sav`，下次载入自动读回）
 - MMC3 扫描线 IRQ、PRG/CHR bank 切换、寄存器写序列（MMC1 移位寄存器）
 
@@ -151,10 +155,10 @@ D:\sgames\fc-emulator
 
 - `cargo test --release`：6 / 6 通过（即时存档往返一致、NES 2.0 头解析、手柄摇杆死区/方向映射、手柄名 ASCII 安全、选择界面边沿触发、Start+Select 复位组合键）
 - nestest：**8991 / 8991 条指令完全一致**
-- blargg / 社区测试 ROM：自动协议测试 45 项中通过 **22 项**；旧版屏幕输出测试抽查 6 项中 5 项通过
-  - 通过：instr_test-v5 16 项中 15 项（仅 `07-abs_xy` 非官方指令失败）、cpu_dummy_writes、APU 长度计数/表/IRQ 标志、VBL/NMI 基础时序 3 项
-  - 未通过（精度边缘项）：APU 帧计数器抖动/DMC、cpu_interrupts_v2 中断延迟、instr_timing、ppu_open_bus、ppu_read_buffer、PPU VBL/NMI 周期级竞争（7 项）、cpu_dummy_reads、非官方指令 abs,X/Y
-- 实机画面：16 款开源游戏中 15 款在无头模式下渲染出正常可辨的画面（见 `shots\g_*.png`）；`filthykitchen.nes` 使用 Mapper 28（未实现），无法运行
+- blargg / 社区测试 ROM：**协议型测试 45 / 45 全部通过，旧版屏幕输出型测试 28 / 28 全部通过**
+  - 协议型（`--test` 判定 `$6000` 状态字）：instr_test-v5 16、instr_timing 2、apu_test 8、cpu_dummy_writes_oam 1、cpu_interrupts_v2 5、oam_read 1、ppu_open_bus 1、ppu_read_buffer 1、ppu_vbl_nmi 10
+  - 屏幕输出型（截图判读）：blargg_ppu_tests 5、branch_timing_tests 3、cpu_dummy_reads 1、sprite_hit_tests 11、sprite_overflow_tests 5、vbl_nmi_timing 3
+- 实机画面：16 款开源游戏 **16 / 16** 在无头模式下渲染出正常可辨的画面（见 `shots\g_*.png`）；其中 `filthykitchen.nes` 使用 Action 53（Mapper 28），已支持并验证标题画面与关卡内 HUD/精灵/滚动
 - GUI：debug 与 release 版均验证了 ROM 选择界面、Enter 载入、游戏画面与标题界面（`shots\screen*.png`、`shots\release_gui.png`）；F1 帮助浮层新增手柄键位且排版完整（`shots\pad_help.png`）
 - 应用图标：`ExtractAssociatedIcon` 从 release exe 读出 32×32 手柄图标、资源内 ProductName/FileDescription 正常；窗口标题栏截图可见新图标（`shots\icon_window.png`）
 - 手柄：加入 gilrs 0.11（Windows.Gaming.Input）后 release 版在**未接手柄**环境下启动/选择界面/进游戏/关闭均正常，无报错；映射与组合键逻辑有 4 项单元测试覆盖。左摇杆上下方向已按实机反馈修正（现为 Y 正值 = 上）；其余实体手柄按键待实机复核（接上后窗口底部会提示 `PAD: <手柄名>`）
@@ -170,10 +174,9 @@ D:\sgames\fc-emulator
 
 ## 已知局限
 
-- APU 帧计数器/DMC 的周期级细节与真实硬件仍有偏差（部分 apu_test 单项失败）。
-- PPU VBL/NMI 在扫描线边界处的周期级竞争（nmi_on/off timing、suppression、even/odd timing）未完全对齐；`ppu_open_bus` 衰减行为未实现。
-- 非官方指令中 SYA/SXA/SHY/SHX 的"不稳定"总线行为为近似实现（instr_test 07-abs_xy 失败）。
-- cpu_interrupts_v2（CLI 延迟、NMI/BRK/IRQ/DMA 竞争）与 instr_timing 未通过，属于少数对时序极敏感的程序才会感知的差异。
-- 未实现联网、金手指、录像回放；Mapper 仅覆盖上述 7 种，不含 Mapper 28（Action 53，因此 `filthykitchen.nes` 无法运行）及 VRC/FME-7 等日系扩展音源芯片。
+- 已覆盖全部 blargg 时序/协议类测试；剩余差异为非时序精度类：SYA/SXA/SHY/SHX 等不稳定指令的总线行为按常见实现近似。
+- Mapper 仅覆盖 NROM/MMC1/UxROM/CNROM/MMC3/AxROM/Action 53/UNROM-512，不含 VRC/FME-7 等日系扩展音源芯片；APU 未模拟扩展音源与非线性混音。
+- 即时存档格式版本为 `RFC3`（包含 PPU 逐点精灵求值状态与渲染开关历史），旧版 `RFC2` 存档不再兼容。
+- 未实现联网、金手指、录像回放。
 - 手柄仅映射 1P（NES 的 2P 手柄寄存器已实现但未开放映射）；仅支持 Windows.Gaming.Input 能识别的手柄（Xbox / XInput 兼容），DInput 老手柄与直连 PS 手柄可能识别不到；暂无震动与摇杆灵敏度设置。
 - 音频输出依赖默认输出设备，无声卡设备时会自动以静音方式运行（画面不受影响）。

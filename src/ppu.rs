@@ -1,9 +1,13 @@
-//! PPU（2C02）逐点（dot）仿真：背景管线、Loopy 滚动、精灵、Sprite0 命中、溢出、VBlank/NMI。
+//! PPU（2C02）逐点（dot）仿真：背景管线、Loopy 滚动、精灵、Sprite0 命中、溢出、VBlank/NMI、
+//! PPU 开放总线（衰减寄存器）与 $2007 读缓冲。
 
 use crate::cart::{Cart, MIRROR_FOUR, MIRROR_H, MIRROR_S0, MIRROR_S1, MIRROR_V};
 
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 240;
+
+/// PPU 开放总线每一位的衰减时间（约 600ms，单位：PPU dot）
+const OPEN_BUS_DECAY_DOTS: u64 = 3_221_591;
 
 #[derive(Clone, Copy, Default)]
 pub struct SpriteLine {
@@ -27,6 +31,10 @@ pub struct Ppu {
     pub w: bool,
     pub read_buffer: u8,
     pub io_db: u8,
+    /// 开放总线每一位最近一次被刷新为 1 的 dot 计数
+    pub io_db_time: [u64; 8],
+    /// 累计 PPU dot 计数（开放总线衰减计时）
+    pub total_dots: u64,
 
     // 显存
     pub vram: Vec<u8>,
@@ -49,12 +57,39 @@ pub struct Ppu {
     pub bg_attr_lo: u16,
     pub bg_attr_hi: u16,
 
-    // 当前扫描线的精灵（在上一行 dot 257 求值）
+    // 当前扫描线的精灵（上一行求值并在 dot 257 装载）
     pub sprites: [SpriteLine; 8],
     pub sprite_count: u8,
 
+    // ---- 逐点精灵求值（secondary OAM / 溢出标志 / 硬件边界行为） ----
+    /// 第二 OAM（求值阶段拷贝到此处，供下一行精灵装载）
+    pub secondary_oam: [u8; 32],
+    /// 求值写入第二 OAM 的地址（0..=32，超过 32 表示 8 个已满，进入溢出检查）
+    pub sec_oam_addr: u16,
+    /// 求值读地址：精灵索引 0..63
+    pub eval_addr_h: u8,
+    /// 求值读地址：精灵内字节偏移 0..3
+    pub eval_addr_l: u8,
+    /// 当前求值候选是否在本行范围内
+    pub eval_in_range: bool,
+    /// 本轮求值已结束（8 个已满并触发溢出后，或 OAM 回绕）
+    pub eval_copy_done: bool,
+    /// 本行第一个进入范围的精灵是否为 OAM 首个（决定 Sprite0 命中）
+    pub eval_sprite0: bool,
+    /// 溢出后用于让硬件“重新对齐”的计数器
+    pub eval_bug_cnt: u8,
+    /// 求值期间从 primary OAM 读出的字节
+    pub oam_read_buf: u8,
+
     // NMI 边沿检测
+    /// 边沿检测器上一次看到的 NMI 输出电平（VBL && NMI_EN）
     pub nmi_output: bool,
+    /// 在 (241,1) 之前一个 dot 读了 $2002：抑制本次 VBL 置位
+    pub vbl_suppress: bool,
+    /// VBL 置位后延迟锁存 NMI 上升沿的倒计时（读 $2002 清除 VBL 或关闭 NMI 可取消）
+    pub nmi_countdown: u8,
+    /// 上一 dot 开始时的"渲染开启"状态（用于奇帧跳点判定，模拟 $2001 写在 dot 中途才生效）
+    pub rendering_prev: bool,
 
     // 帧缓冲 ARGB(0x00RRGGBB)
     pub frame_buf: Vec<u32>,
@@ -65,6 +100,12 @@ pub struct Ppu {
 }
 
 impl Ppu {
+    /// 上电时的调色板内容（与 blargg NES PPU 测试记录的实测值一致：FCEUX 等模拟器同表）
+    pub const POWER_UP_PALETTE: [u8; 32] = [
+        0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+        0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+    ];
+
     pub fn new() -> Self {
         Ppu {
             ctrl: 0,
@@ -77,8 +118,10 @@ impl Ppu {
             w: false,
             read_buffer: 0,
             io_db: 0,
+            io_db_time: [0; 8],
+            total_dots: 0,
             vram: vec![0u8; 0x800],
-            palette: [0u8; 32],
+            palette: Self::POWER_UP_PALETTE,
             oam: [0xFFu8; 256],
             scanline: 0,
             dot: 0,
@@ -94,7 +137,19 @@ impl Ppu {
             bg_attr_hi: 0,
             sprites: [SpriteLine::default(); 8],
             sprite_count: 0,
+            secondary_oam: [0xFF; 32],
+            sec_oam_addr: 0,
+            eval_addr_h: 0,
+            eval_addr_l: 0,
+            eval_in_range: false,
+            eval_copy_done: false,
+            eval_sprite0: false,
+            eval_bug_cnt: 0,
+            oam_read_buf: 0xFF,
             nmi_output: false,
+            vbl_suppress: false,
+            nmi_countdown: 0,
+            rendering_prev: false,
             frame_buf: vec![0; WIDTH * HEIGHT],
             frame_ready: false,
             frames_rendered: 0,
@@ -112,6 +167,8 @@ impl Ppu {
         self.w = false;
         self.read_buffer = 0;
         self.io_db = 0;
+        self.io_db_time = [0; 8];
+        self.total_dots = 0;
         self.scanline = 261;
         self.dot = 0;
         self.frame = 0;
@@ -121,11 +178,23 @@ impl Ppu {
         self.bg_attr_lo = 0;
         self.bg_attr_hi = 0;
         self.sprite_count = 0;
+        self.secondary_oam = [0xFF; 32];
+        self.sec_oam_addr = 0;
+        self.eval_addr_h = 0;
+        self.eval_addr_l = 0;
+        self.eval_in_range = false;
+        self.eval_copy_done = false;
+        self.eval_sprite0 = false;
+        self.eval_bug_cnt = 0;
+        self.oam_read_buf = 0xFF;
         self.nmi_output = false;
+        self.vbl_suppress = false;
+        self.nmi_countdown = 0;
+        self.rendering_prev = false;
         self.frame_ready = false;
         self.frames_rendered = 0;
         self.vram.iter_mut().for_each(|b| *b = 0);
-        self.palette = [0; 32];
+        self.palette = Self::POWER_UP_PALETTE;
         self.oam = [0xFF; 256];
     }
 
@@ -218,7 +287,42 @@ impl Ppu {
         (r << 16) | (g << 8) | b
     }
 
-    pub fn poll_nmi_edge(&mut self) -> bool {
+    // ---------------- 开放总线（衰减寄存器） ----------------
+    /// 读出开放总线当前值（先按衰减时间把超时的 1 位衰减为 0）
+    pub fn open_bus_value(&mut self) -> u8 {
+        let now = self.total_dots;
+        for i in 0..8 {
+            let bit = 1u8 << i;
+            if self.io_db & bit != 0 && now.saturating_sub(self.io_db_time[i]) > OPEN_BUS_DECAY_DOTS {
+                self.io_db &= !bit;
+            }
+        }
+        self.io_db
+    }
+
+    /// 以给定值刷新掩码内的开放总线位
+    pub fn refresh_open_bus(&mut self, mask: u8, value: u8) {
+        let now = self.total_dots;
+        for i in 0..8 {
+            let bit = 1u8 << i;
+            if mask & bit != 0 {
+                if value & bit != 0 {
+                    self.io_db |= bit;
+                    self.io_db_time[i] = now;
+                } else {
+                    self.io_db &= !bit;
+                }
+            }
+        }
+    }
+
+    /// 写任意 PPU 寄存器：整个开放总线被刷新为写入值
+    pub fn write_open_bus(&mut self, val: u8) {
+        self.refresh_open_bus(0xFF, val);
+    }
+
+    #[inline]
+    fn update_nmi_line(&mut self) -> bool {
         let out = (self.status & 0x80 != 0) && (self.ctrl & 0x80 != 0);
         let edge = out && !self.nmi_output;
         self.nmi_output = out;
@@ -226,25 +330,54 @@ impl Ppu {
     }
 
     // ---------------- CPU 寄存器接口 ----------------
-    pub fn write_ctrl(&mut self, val: u8) {
-        let old = self.ctrl;
+    /// 写 $2000；返回是否立即出现了 NMI 上升沿（VBL 已置位时使能 NMI）
+    pub fn write_ctrl(&mut self, val: u8) -> bool {
         self.ctrl = val;
         // 只有 nametable 位被写入 t
         self.t = (self.t & !0x0C00) | ((val as u16 & 0x03) << 10);
-        let _ = old;
+        self.write_open_bus(val);
+        let new_en = val & 0x80 != 0;
+        // 与本 dot 的预渲染行 VBL 清除竞争：清除先于写入生效（同一点上使能 NMI 不会产生边沿）
+        if self.scanline == 261 && self.dot == 1 {
+            self.status &= !0xE0;
+            self.vbl_suppress = false;
+            self.nmi_countdown = 0;
+            self.update_nmi_line();
+        }
+        if self.nmi_countdown > 0 {
+            // VBL 置位后的上升沿尚在延迟锁存中，由倒计时负责
+            if !new_en {
+                self.nmi_countdown = 0;
+                self.nmi_output = false;
+            }
+            return false;
+        }
+        self.update_nmi_line()
     }
 
     pub fn read_status(&mut self) -> u8 {
-        let val = (self.status & 0xE0) | (self.io_db & 0x1F);
+        let low = self.open_bus_value() & 0x1F;
+        let val = (self.status & 0xE0) | low;
+        // 与 VBL 置位竞争：在 (241,1) 执行前读取 → 抑制本次置位
+        if self.scanline == 241 && self.dot == 1 {
+            self.vbl_suppress = true;
+        }
         self.status &= !0x80;
         self.w = false;
-        self.io_db = val;
+        // 低 5 位来自开放总线（不刷新其衰减保持时间）；高 3 位为 PPU 定义值，刷新对应位
+        self.refresh_open_bus(0xE0, val);
+        self.nmi_countdown = 0;
+        self.nmi_output = false;
         val
     }
 
     pub fn read_oam(&mut self) -> u8 {
-        let v = self.oam[self.oam_addr as usize];
-        self.io_db = v;
+        let mut v = self.oam[self.oam_addr as usize];
+        // 精灵属性字节的第 2-4 位未实现，恒读为 0
+        if self.oam_addr & 3 == 2 {
+            v &= !0x1C;
+        }
+        self.refresh_open_bus(0xFF, v);
         v
     }
 
@@ -277,17 +410,25 @@ impl Ppu {
 
     pub fn read_data(&mut self, cart: &mut Cart) -> u8 {
         let addr = self.v & 0x3FFF;
-        let val = if addr >= 0x3F00 {
-            // 调色板读取无缓冲延迟；读缓冲区被 "下方" nametable 数据填充
-            let pal = (self.palette[Self::pal_index(addr)] & 0x3F) | (self.io_db & 0xC0);
-            self.read_buffer = self.ppu_read_mem(cart, addr & 0x2FFF);
-            pal
+        let val;
+        if addr >= 0x3F00 {
+            // 调色板读取无缓冲延迟；高 2 位来自开放总线
+            let bus = self.open_bus_value();
+            let mut pal = self.palette[Self::pal_index(addr)];
+            if self.mask & 0x01 != 0 {
+                pal &= 0x30;
+            } else {
+                pal &= 0x3F;
+            }
+            val = pal | (bus & 0xC0);
+            // 读缓冲区被 "下方" nametable 数据（addr - $1000）填充
+            self.read_buffer = self.ppu_read_mem(cart, (addr - 0x1000) & 0x3FFF);
+            self.refresh_open_bus(0x3F, val);
         } else {
-            let v = self.read_buffer;
+            val = self.read_buffer;
             self.read_buffer = self.ppu_read_mem(cart, addr);
-            v
-        };
-        self.io_db = val;
+            self.refresh_open_bus(0xFF, val);
+        }
         self.v = self.v.wrapping_add(if self.ctrl & 0x04 != 0 { 32 } else { 1 }) & 0x7FFF;
         val
     }
@@ -353,31 +494,140 @@ impl Ppu {
         self.bg_attr_hi <<= 1;
     }
 
-    /// 求值下一扫描线的精灵（在当前扫描线 dot 257 调用）
-    fn eval_sprites(&mut self, cart: &mut Cart) {
-        let next_line = if self.scanline == 261 { 0 } else { self.scanline + 1 };
-        self.sprite_count = 0;
-        for s in self.sprites.iter_mut() {
-            *s = SpriteLine::default();
-        }
-        if next_line >= 240 {
+    /// 精灵求值开始（dot 65，把 OAMADDR 当作第一个候选的 Y 字节）
+    fn sprite_eval_start(&mut self) {
+        self.eval_sprite0 = false;
+        self.eval_in_range = false;
+        self.sec_oam_addr = 0;
+        self.eval_bug_cnt = 0;
+        self.eval_copy_done = false;
+        self.eval_addr_h = (self.oam_addr >> 2) & 0x3F;
+        self.eval_addr_l = self.oam_addr & 3;
+    }
+
+    /// 逐点推进精灵求值（仅可见行且渲染开启时调用，dot 1..=256）：
+    /// 1..64 清理第二 OAM（每 2 dot 写 1 字节 0xFF），65..256 奇 dot 读 primary OAM、
+    /// 偶 dot 做范围判断 / 拷贝 / 溢出检查（含硬件的错位 Y 字节 bug）。
+    fn sprite_eval_dot(&mut self, dot: u16) {
+        if dot <= 64 {
+            self.secondary_oam[((dot - 1) >> 1) as usize] = 0xFF;
+            self.oam_read_buf = 0xFF;
             return;
         }
+        if dot & 1 == 1 {
+            if dot == 65 {
+                self.sprite_eval_start();
+            }
+            self.oam_read_buf = self.oam[self.oam_addr as usize];
+        } else {
+            if dot == 256 {
+                self.sprite_count = (((self.sec_oam_addr + 3) >> 2) as u8).min(8);
+            }
+            self.sprite_eval_step(dot);
+            self.oam_addr = (self.eval_addr_h << 2) | (self.eval_addr_l & 3);
+        }
+    }
+
+    fn sprite_eval_step(&mut self, dot: u16) {
+        let sl = self.scanline;
         let height: i32 = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
-        let mut count = 0usize;
-        for i in 0..64 {
-            let y = self.oam[i * 4] as i32;
-            let row = next_line - (y + 1);
+        let buf = self.oam_read_buf;
+        let in_range = sl >= buf as i32 && sl < buf as i32 + height;
+
+        if self.eval_copy_done {
+            // 求值已结束：仅按硬件继续递增地址（若第二 OAM 溢出则奇 dot 读到的是第二 OAM）
+            if self.sec_oam_addr >= 32 {
+                self.oam_read_buf = self.secondary_oam[(self.sec_oam_addr as usize) & 0x1F];
+            }
+            self.eval_addr_h = (self.eval_addr_h + 1) & 0x3F;
+            return;
+        }
+
+        if !self.eval_in_range && in_range {
+            self.eval_in_range = true;
+        }
+
+        if self.sec_oam_addr < 32 {
+            // 拷贝候选字节到第二 OAM
+            self.secondary_oam[self.sec_oam_addr as usize] = buf;
+            if self.eval_in_range {
+                if dot == 66 {
+                    // 第一个拷贝进来的 Y 在范围内 → 该精灵计为 sprite 0
+                    self.eval_sprite0 = true;
+                }
+                self.eval_addr_l += 1;
+                self.sec_oam_addr += 1;
+                if self.eval_addr_l >= 4 {
+                    self.eval_addr_h = (self.eval_addr_h + 1) & 0x3F;
+                    self.eval_addr_l = 0;
+                    if self.eval_addr_h == 0 {
+                        self.eval_copy_done = true;
+                    }
+                }
+                if self.sec_oam_addr & 3 == 0 {
+                    // 4 字节拷贝完成
+                    self.eval_in_range = false;
+                    if self.eval_addr_l != 0 && !in_range {
+                        // 求值起点未对齐时的重新对齐（若最后读到的字节恰好“在范围内”则不重对齐）
+                        self.eval_addr_l = 0;
+                    }
+                }
+            } else {
+                // 不在本行：跳过整个精灵
+                self.eval_addr_h = (self.eval_addr_h + 1) & 0x3F;
+                self.eval_addr_l = 0;
+                if self.eval_addr_h == 0 {
+                    self.eval_copy_done = true;
+                }
+            }
+        } else if self.eval_in_range {
+            // 已有 8 个精灵且该候选在范围内 → 置 sprite overflow
+            self.status |= 0x20;
+            self.eval_addr_l = self.eval_addr_l.wrapping_add(1);
+            if self.eval_addr_l == 4 {
+                self.eval_addr_h = (self.eval_addr_h + 1) & 0x3F;
+                self.eval_addr_l = 0;
+            }
+            if self.eval_bug_cnt == 0 {
+                self.eval_bug_cnt = 3;
+            } else {
+                self.eval_bug_cnt -= 1;
+                if self.eval_bug_cnt == 0 {
+                    self.eval_copy_done = true;
+                    self.eval_addr_l = 0;
+                }
+            }
+        } else {
+            // 不在本行：触发硬件 sprite 求值 bug —— 高、低地址同时递增，
+            // 于是下一个候选会把上一个精灵的非 Y 字节当作 Y 判断（错位）
+            self.eval_addr_h = (self.eval_addr_h + 1) & 0x3F;
+            self.eval_addr_l = (self.eval_addr_l + 1) & 3;
+            if self.eval_addr_h == 0 {
+                self.eval_copy_done = true;
+            }
+        }
+    }
+
+    /// 在 dot 257 根据第二 OAM 为下一扫描线装载精灵图样数据
+    fn load_sprites_for_next_line(&mut self, cart: &mut Cart) {
+        let sl = self.scanline;
+        let height: i32 = if self.ctrl & 0x20 != 0 { 16 } else { 8 };
+        for i in 0..8 {
+            self.sprites[i] = SpriteLine::default();
+        }
+        let cnt = (self.sprite_count as usize).min(8);
+        for i in 0..cnt {
+            let sy = self.secondary_oam[i * 4] as i32;
+            if sy >= 240 {
+                continue; // Y >= 240：不在屏幕内
+            }
+            let row = sl - sy; // 下一行在该精灵内的行号（Y 字节记录的是顶部上一行）
             if row < 0 || row >= height {
                 continue;
             }
-            if count >= 8 {
-                self.status |= 0x20; // sprite overflow
-                break;
-            }
-            let tile = self.oam[i * 4 + 1];
-            let attr = self.oam[i * 4 + 2];
-            let x = self.oam[i * 4 + 3];
+            let tile = self.secondary_oam[i * 4 + 1];
+            let attr = self.secondary_oam[i * 4 + 2];
+            let x = self.secondary_oam[i * 4 + 3];
             let mut r = row as u16;
             if attr & 0x80 != 0 {
                 r = height as u16 - 1 - r; // 垂直翻转
@@ -400,20 +650,18 @@ impl Ppu {
                 lo = lo.reverse_bits();
                 hi = hi.reverse_bits();
             }
-            self.sprites[count] = SpriteLine {
+            self.sprites[i] = SpriteLine {
                 x,
                 attr,
                 lo,
                 hi,
-                is_zero: i == 0,
+                is_zero: i == 0 && self.eval_sprite0,
             };
-            count += 1;
         }
-        self.sprite_count = count as u8;
     }
 
     #[inline]
-    fn render_pixel(&mut self, cart: &mut Cart) {
+    fn render_pixel(&mut self) {
         let x = (self.dot - 1) as usize;
         let y = self.scanline as usize;
         let bg_enabled = self.mask & 0x08 != 0;
@@ -487,28 +735,42 @@ impl Ppu {
         } else {
             0x10 + (sp_pal as usize) * 4 + sp_pixel as usize
         };
-        // 抑制未使用告警
-        let _ = cart;
         self.frame_buf[y * WIDTH + x] = self.palette_color(palette_idx);
     }
 
-    /// 推进一个 PPU 点周期；返回是否出现 NMI 上升沿。
+    /// 推进一个 PPU 点周期；返回是否产生 NMI 上升沿。
     pub fn clock(&mut self, cart: &mut Cart) -> bool {
+        self.total_dots += 1;
         let rendering = self.mask & 0x18 != 0;
-        let mut sl = self.scanline;
-        let mut dot = self.dot;
+        let mut nmi_edge = false;
 
-        // 奇数帧预渲染行跳过 dot 0
-        if sl == 261 && dot == 0 && self.odd_frame && rendering {
-            dot = 1;
-            self.dot = 1;
-        }
+        // 上一 dot 开始时的渲染开关：$2001 的写在 CPU 周期中途（dot 内）才生效，
+        // 因此奇帧跳点判定（预渲染行 dot 339）看到的是"写之前"的渲染状态
+        let rendering_for_skip = self.rendering_prev;
+        self.rendering_prev = rendering;
 
+        let sl = self.scanline;
+        let dot = self.dot;
+
+        // ---- 状态标志事件 ----
         if sl == 261 && dot == 1 {
-            self.status &= !0xE0; // 清除 VBlank / Sprite0 / Overflow
+            // 预渲染行 dot 1：清除 VBlank / Sprite0 / Overflow
+            self.status &= !0xE0;
+            self.vbl_suppress = false;
+            self.nmi_countdown = 0;
+            self.update_nmi_line();
         }
         if sl == 241 && dot == 1 {
-            self.status |= 0x80; // 进入 VBlank
+            if self.vbl_suppress {
+                // 与读 $2002 竞争：本次 VBL 置位被抑制
+                self.vbl_suppress = false;
+            } else {
+                self.status |= 0x80;
+                if self.ctrl & 0x80 != 0 {
+                    // 上升沿延迟到 dot 3 末（B4 边界）锁存：同一 dot 边界上先执行 CPU 写（可取消），再锁存边沿
+                    self.nmi_countdown = 3;
+                }
+            }
         }
 
         let visible_or_pre = (0..240).contains(&sl) || sl == 261;
@@ -555,8 +817,9 @@ impl Ppu {
             if dot == 257 {
                 self.load_bg_shifters();
                 self.copy_x();
-                // 为下一扫描线求值精灵并装载
-                self.eval_sprites(cart);
+                // 精灵求值已结束：OAMADDR 归零，并根据第二 OAM 装载下一行的精灵
+                self.oam_addr = 0;
+                self.load_sprites_for_next_line(cart);
             }
             if sl == 261 && (280..305).contains(&dot) {
                 self.copy_y();
@@ -567,9 +830,14 @@ impl Ppu {
             }
         }
 
+        // 逐点精灵求值（仅可见扫描线；预渲染行不清理第二 OAM 也不求值）
+        if rendering && (0..240).contains(&sl) && (1..=256).contains(&dot) {
+            self.sprite_eval_dot(dot);
+        }
+
         // 像素输出
         if (0..240).contains(&sl) && (1..=256).contains(&dot) {
-            self.render_pixel(cart);
+            self.render_pixel();
         }
 
         // 帧结束
@@ -581,18 +849,30 @@ impl Ppu {
 
         // 推进时序
         self.dot += 1;
-        if self.dot > 340 {
+        if self.scanline == 261 && self.dot == 340 && self.odd_frame && rendering_for_skip {
+            // 奇帧且渲染开启：跳过预渲染行 dot 340，直接进入 (0,0)
+            // 渲染开关取 dot 339 开始且本周期写入生效之前的值（写周期中途才生效）
+            self.dot = 0;
+            self.scanline = 0;
+            self.odd_frame = false;
+        } else if self.dot > 340 {
             self.dot = 0;
             self.scanline += 1;
             if self.scanline > 261 {
                 self.scanline = 0;
                 self.odd_frame = !self.odd_frame;
             }
-            sl = self.scanline;
-            let _ = sl;
         }
 
-        self.poll_nmi_edge()
+        // NMI 上升沿延迟锁存
+        if self.nmi_countdown > 0 {
+            self.nmi_countdown -= 1;
+            if self.nmi_countdown == 0 && self.update_nmi_line() {
+                nmi_edge = true;
+            }
+        }
+
+        nmi_edge
     }
 }
 

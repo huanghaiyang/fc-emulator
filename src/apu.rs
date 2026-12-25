@@ -1,4 +1,11 @@
 //! APU（2A03 音频单元）：脉冲×2、三角、噪声、DMC，帧计数器、长度/包络/扫频、混音与重采样。
+//!
+//! 时序模型（NTSC）：
+//! - 帧计数器与 DMC 定时器每个 CPU 周期推进一次；
+//! - 脉冲/噪声的定时器每 2 个 CPU 周期（一个 APU 周期）推进一次，三角定时器每 CPU 周期推进；
+//! - 帧计数器 4 步模式：29830 周期，IRQ 标志在 29828 周期置位，半帧在 14913/29829；
+//!   5 步模式（写 $4017 bit7）：37282 周期，无 IRQ，写入时立即时钟一次半帧；
+//! - 写 $4017 后计数器延迟 3 或 4 个 CPU 周期复位（奇偶抖动）。
 
 pub const CPU_CLOCK: f64 = 1_789_773.0;
 
@@ -26,8 +33,17 @@ const NOISE_PERIODS: [u16; 16] = [
 
 /// NTSC DMC 速率表（CPU 周期）
 const DMC_RATES: [u16; 16] = [
-    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 108, 84, 72, 54,
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
 ];
+
+// 帧计数器事件表（CPU 周期）
+const FC_M0_LEN: i32 = 29830;
+const FC_M1_LEN: i32 = 37282;
+const FC_QUARTER: [i32; 4] = [7457, 14913, 22371, 29829];
+const FC_HALF: [i32; 2] = [14913, 29829];
+const FC_IRQ_AT: i32 = 29828;
+const FC_M1_QUARTER: [i32; 4] = [7457, 14913, 22371, 37281];
+const FC_M1_HALF: [i32; 2] = [14913, 37281];
 
 #[derive(Clone, Copy, Default)]
 struct Envelope {
@@ -219,25 +235,12 @@ struct Dmc {
     output: u8,
     sample_addr: u16,
     current_addr: u16,
+    /// $4013 写入的样本长度（字节数 = val*16+1），重启/循环时装入 bytes_remaining
+    length_reg: u16,
     bytes_remaining: u16,
     need_byte: bool,
     dma_addr: u16,
     irq_pending: bool,
-}
-
-impl Dmc {
-    fn restart(&mut self) {
-        self.current_addr = 0xC000 | self.sample_addr;
-        self.bytes_remaining = 4096 * 8 + 1;
-    }
-
-    fn output(&self) -> u8 {
-        if self.enabled {
-            self.output
-        } else {
-            0
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -251,8 +254,14 @@ pub struct Apu {
     // 帧计数器
     mode5: bool,
     irq_inhibit: bool,
-    frame_cycle: u32,
+    /// 当前帧计数器位置；负数表示 $4017 写入后的复位延迟（-3 或 -4）
+    frame_cycle: i32,
     frame_irq: bool,
+    /// 送给 CPU 的 IRQ 线电平（比内部标志晚 1 个 CPU 周期可见：硬件里 APU 在 φ2 内
+    /// 置位标志，而 CPU 对 IRQ 线的电平采样发生在同一 φ2 的稍早时刻）
+    irq_out: bool,
+    /// APU 分频相位：每个 CPU 周期翻转；为 true 时本周期时钟脉冲/噪声定时器
+    apu_phase: bool,
 
     // 混音/重采样
     pub sample_rate: u32,
@@ -280,11 +289,16 @@ impl Apu {
                 shift: 1,
                 ..Noise::default()
             },
-            dmc: Dmc::default(),
+            dmc: Dmc {
+                timer_period: DMC_RATES[0],
+                ..Dmc::default()
+            },
             mode5: false,
             irq_inhibit: false,
             frame_cycle: 0,
             frame_irq: false,
+            irq_out: false,
+            apu_phase: false,
             sample_rate: sample_rate.max(8000),
             sample_counter: 0.0,
             hp_prev_in: 0.0,
@@ -413,11 +427,10 @@ impl Apu {
                 self.dmc.output = val & 0x7F;
             }
             0x4012 => {
-                self.dmc.sample_addr = (val as u16) << 6;
+                self.dmc.sample_addr = ((val as u16) << 6) & 0xFFC0;
             }
             0x4013 => {
-                // 长度计数器装载 = 直接设置字节数
-                self.dmc.bytes_remaining = (val as u16) << 4 | 1;
+                self.dmc.length_reg = ((val as u16) << 4) | 1;
             }
             0x4015 => {
                 self.pulse1.enabled = val & 0x01 != 0;
@@ -439,10 +452,16 @@ impl Apu {
                 self.dmc.enabled = val & 0x10 != 0;
                 if !self.dmc.enabled {
                     self.dmc.bytes_remaining = 0;
+                    self.dmc.need_byte = false;
+                    self.dmc.bits_remaining = 0;
+                    self.dmc.sample_buffer = None;
                 } else if self.dmc.bytes_remaining == 0 {
-                    self.dmc.restart();
+                    // 仅在上一段样本已结束/未在播放时重启
+                    self.dmc.current_addr = 0xC000 | self.dmc.sample_addr;
+                    self.dmc.bytes_remaining = self.dmc.length_reg;
                 }
                 self.dmc.irq_pending = false;
+                self.dmc_update_request();
             }
             0x4017 => {
                 self.mode5 = val & 0x80 != 0;
@@ -450,12 +469,14 @@ impl Apu {
                 if self.irq_inhibit {
                     self.frame_irq = false;
                 }
+                // 复位延迟 3 或 4 个 CPU 周期（由 APU 分频相位决定）
+                let delay = if self.apu_phase { 4 } else { 3 };
                 if self.mode5 {
                     // 立即时钟一次 quarter + half
                     self.clock_quarter();
                     self.clock_half();
                 }
-                self.frame_cycle = 0;
+                self.frame_cycle = -delay;
             }
             _ => {}
         }
@@ -475,7 +496,7 @@ impl Apu {
         if self.noise.length_counter > 0 {
             v |= 0x08;
         }
-        if self.dmc.bytes_remaining > 0 {
+        if self.dmc.bytes_remaining > 0 || self.dmc.bits_remaining > 0 {
             v |= 0x10;
         }
         if self.frame_irq {
@@ -489,10 +510,19 @@ impl Apu {
     }
 
     pub fn irq_line(&self) -> bool {
-        self.frame_irq || self.dmc.irq_pending
+        self.irq_out
     }
 
-    /// 由总线在 CPU 周期中调用：如果 DMC 需要取字节，返回要读取的 CPU 地址。
+    #[inline]
+    fn dmc_update_request(&mut self) {
+        let d = &mut self.dmc;
+        if d.enabled && d.sample_buffer.is_none() && d.bytes_remaining > 0 && !d.need_byte {
+            d.need_byte = true;
+            d.dma_addr = d.current_addr;
+        }
+    }
+
+    /// 由总线在 CPU 读周期调用：如果需要取 DMC 字节，返回要读取的 CPU 地址。
     pub fn take_dmc_request(&mut self) -> Option<u16> {
         if self.dmc.need_byte && self.dmc.enabled && self.dmc.bytes_remaining > 0 {
             self.dmc.need_byte = false;
@@ -504,9 +534,22 @@ impl Apu {
     }
 
     pub fn fill_dmc(&mut self, byte: u8) {
-        self.dmc.sample_buffer = Some(byte);
-        self.dmc.current_addr = self.dmc.current_addr.wrapping_add(1);
-        self.dmc.bytes_remaining = self.dmc.bytes_remaining.saturating_sub(1);
+        let d = &mut self.dmc;
+        d.need_byte = false;
+        d.sample_buffer = Some(byte);
+        d.current_addr = d.current_addr.wrapping_add(1);
+        if d.bytes_remaining > 0 {
+            d.bytes_remaining -= 1;
+        }
+        if d.bytes_remaining == 0 {
+            if d.loop_flag {
+                d.current_addr = 0xC000 | d.sample_addr;
+                d.bytes_remaining = d.length_reg;
+            } else if d.irq_enable {
+                d.irq_pending = true;
+            }
+        }
+        self.dmc_update_request();
     }
 
     // ---------------- 时钟 ----------------
@@ -526,7 +569,6 @@ impl Apu {
     }
 
     fn clock_half(&mut self) {
-        // 长度计数器
         if !self.pulse1.length_halt && self.pulse1.length_counter > 0 {
             self.pulse1.length_counter -= 1;
         }
@@ -548,37 +590,28 @@ impl Apu {
         let mut quarter = false;
         let mut half = false;
         if self.mode5 {
-            match self.frame_cycle {
-                7457 | 14913 | 22371 => quarter = true,
-                37281 => {
-                    quarter = true;
-                    half = true;
-                }
-                37282 => {
-                    self.frame_cycle = 0;
-                }
-                _ => {}
+            if FC_M1_QUARTER.contains(&self.frame_cycle) {
+                quarter = true;
             }
-            if self.frame_cycle == 14913 {
+            if FC_M1_HALF.contains(&self.frame_cycle) {
                 half = true;
+            }
+            if self.frame_cycle >= FC_M1_LEN {
+                self.frame_cycle = 0;
             }
         } else {
-            match self.frame_cycle {
-                7457 | 14913 | 22371 => quarter = true,
-                29829 => {
-                    quarter = true;
-                    half = true;
-                    if !self.irq_inhibit {
-                        self.frame_irq = true;
-                    }
-                }
-                29830 => {
-                    self.frame_cycle = 0;
-                }
-                _ => {}
+            if FC_QUARTER.contains(&self.frame_cycle) {
+                quarter = true;
             }
-            if self.frame_cycle == 14913 || self.frame_cycle == 29829 {
+            if FC_HALF.contains(&self.frame_cycle) {
                 half = true;
+            }
+            if (FC_IRQ_AT..=FC_M0_LEN).contains(&self.frame_cycle) && !self.irq_inhibit {
+                // 帧 IRQ 标志在回绕前连续 3 个 CPU 周期被置位（读 $4015 清除后可能再次置位）
+                self.frame_irq = true;
+            }
+            if self.frame_cycle >= FC_M0_LEN {
+                self.frame_cycle = 0;
             }
         }
         if quarter {
@@ -589,46 +622,37 @@ impl Apu {
         }
     }
 
-    #[inline]
-    fn apu_cycle(&mut self) {
-        self.apu_cycles += 1;
-        self.pulse1.clock_timer();
-        self.pulse2.clock_timer();
-        self.triangle.clock_timer();
-        self.noise.clock_timer();
-
-        // DMC
-        if self.dmc.timer == 0 {
-            self.dmc.timer = self.dmc.timer_period.max(1);
-            if self.dmc.bits_remaining == 0 {
-                if let Some(b) = self.dmc.sample_buffer.take() {
-                    self.dmc.shift_register = b;
-                    self.dmc.bits_remaining = 8;
-                } else if self.dmc.bytes_remaining == 0 && self.dmc.loop_flag {
-                    self.dmc.restart();
+    fn dmc_tick(&mut self) {
+        let d = &mut self.dmc;
+        if d.timer == 0 {
+            d.timer = d.timer_period.saturating_sub(1);
+            if d.bits_remaining == 0 {
+                if let Some(b) = d.sample_buffer.take() {
+                    d.shift_register = b;
+                    d.bits_remaining = 8;
                 }
             }
-            if self.dmc.bits_remaining > 0 {
-                if self.dmc.shift_register & 1 != 0 {
-                    if self.dmc.output <= 125 {
-                        self.dmc.output += 2;
+            if d.bits_remaining > 0 {
+                if d.shift_register & 1 != 0 {
+                    if d.output <= 125 {
+                        d.output += 2;
                     }
-                } else if self.dmc.output >= 2 {
-                    self.dmc.output -= 2;
+                } else if d.output >= 2 {
+                    d.output -= 2;
                 }
-                self.dmc.shift_register >>= 1;
-                self.dmc.bits_remaining -= 1;
+                d.shift_register >>= 1;
+                d.bits_remaining -= 1;
+                // 8 位播完后同一个 tick 立即从缓冲区装载下一字节（不留状态位掉 0 的空隙）
+                if d.bits_remaining == 0 {
+                    if let Some(b) = d.sample_buffer.take() {
+                        d.shift_register = b;
+                        d.bits_remaining = 8;
+                    }
+                }
             }
         } else {
-            self.dmc.timer -= 1;
+            d.timer -= 1;
         }
-        // 需要从内存取样本字节
-        if self.dmc.sample_buffer.is_none() && self.dmc.bytes_remaining > 0 && self.dmc.enabled {
-            self.dmc.dma_addr = self.dmc.current_addr;
-            self.dmc.need_byte = true;
-        }
-
-        self.clock_frame_counter();
     }
 
     #[inline]
@@ -643,7 +667,11 @@ impl Apu {
         };
         let t = self.triangle.output() as f32 / 8227.0;
         let n = self.noise.output() as f32 / 12241.0;
-        let d = self.dmc.output() as f32 / 22638.0;
+        let d = if self.dmc.enabled {
+            (self.dmc.output & 0x7F) as f32
+        } else {
+            0.0
+        } / 22638.0;
         let tnd_sum = t + n + d;
         let tnd_out = if tnd_sum > 0.0 {
             159.79 / (1.0 / tnd_sum + 100.0)
@@ -653,11 +681,32 @@ impl Apu {
         pulse_out + tnd_out
     }
 
-    /// 推进一个 CPU 周期（内部走两个 APU 周期），并按采样率重采样输出。
+    /// 推进一个 CPU 周期：帧计数器、DMC 与三角每周期推进，脉冲/噪声每两周期推进一次，
+    /// 并按采样率重采样输出。
     pub fn tick_cpu(&mut self) {
-        self.apu_cycle();
-        self.apu_cycle();
+        self.apu_cycles += 1;
+        // CPU 对 IRQ 线的采样点早于本周期内 APU 置位标志的时刻：先把上一周期末尾的
+        // IRQ 状态锁存给 CPU，再推进 APU 逻辑
+        self.irq_out = self.frame_irq || self.dmc.irq_pending;
 
+        // 帧计数器
+        self.clock_frame_counter();
+
+        // 三角与 DMC 定时器：每个 CPU 周期
+        self.triangle.clock_timer();
+        self.dmc_tick();
+
+        // 脉冲与噪声定时器：每两个 CPU 周期（一个 APU 周期）
+        self.apu_phase = !self.apu_phase;
+        if self.apu_phase {
+            self.pulse1.clock_timer();
+            self.pulse2.clock_timer();
+            self.noise.clock_timer();
+        }
+
+        self.dmc_update_request();
+
+        // 重采样
         let inc = self.sample_rate as f64 / CPU_CLOCK;
         self.sample_counter += inc;
         if self.sample_counter >= 1.0 {

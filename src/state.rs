@@ -3,7 +3,7 @@
 
 use crate::nes::Nes;
 
-const MAGIC: &[u8; 4] = b"RFC1";
+const MAGIC: &[u8; 4] = b"RFC3";
 
 struct Writer {
     buf: Vec<u8>,
@@ -104,15 +104,25 @@ pub fn save_state(nes: &Nes) -> Vec<u8> {
     w.u16(cpu.pc);
     w.u64(cpu.cycles);
     w.bool(cpu.nmi_pending);
+    w.bool(cpu.irq_pending);
     w.bool(cpu.irq_line);
     w.u64(cpu.nmi_count);
     w.u64(cpu.irq_count);
     // ---- 总线 ----
     w.bytes(&nes.bus.ram);
     w.u8(nes.bus.open_bus);
-    w.u32(nes.bus.dma_stall);
     w.bool(nes.bus.nmi_pending);
-    w.bool(nes.delayed_nmi);
+    w.u64(nes.bus.cycles);
+    match nes.bus.oam_dma_page {
+        Some(p) => {
+            w.bool(true);
+            w.u8(p);
+        }
+        None => {
+            w.bool(false);
+            w.u8(0);
+        }
+    }
     w.u64(nes.total_cycles);
     for c in &nes.bus.ctrl {
         w.u8(c.buttons);
@@ -131,6 +141,10 @@ pub fn save_state(nes: &Nes) -> Vec<u8> {
     w.bool(p.w);
     w.u8(p.read_buffer);
     w.u8(p.io_db);
+    for t in &p.io_db_time {
+        w.u64(*t);
+    }
+    w.u64(p.total_dots);
     w.bytes(&p.vram);
     w.bytes(&p.palette);
     w.bytes(&p.oam);
@@ -154,7 +168,19 @@ pub fn save_state(nes: &Nes) -> Vec<u8> {
         w.bool(s.is_zero);
     }
     w.u8(p.sprite_count);
+    w.bytes(&p.secondary_oam);
+    w.u16(p.sec_oam_addr);
+    w.u8(p.eval_addr_h);
+    w.u8(p.eval_addr_l);
+    w.bool(p.eval_in_range);
+    w.bool(p.eval_copy_done);
+    w.bool(p.eval_sprite0);
+    w.u8(p.eval_bug_cnt);
+    w.u8(p.oam_read_buf);
     w.bool(p.nmi_output);
+    w.bool(p.vbl_suppress);
+    w.u8(p.nmi_countdown);
+    w.bool(p.rendering_prev);
     w.bool(p.frame_ready);
     w.u64(p.frames_rendered);
     // ---- 卡带 ----
@@ -170,6 +196,11 @@ pub fn save_state(nes: &Nes) -> Vec<u8> {
     w.u8(c.chr_bank);
     w.u8(c.m30_prg);
     w.u8(c.m30_chr);
+    w.u8(c.m28_sel);
+    w.u8(c.m28_chr);
+    w.u8(c.m28_inner);
+    w.u8(c.m28_mode);
+    w.u8(c.m28_outer);
     w.u8(c.m3.bank_select);
     w.bytes(&c.m3.banks);
     w.u8(c.m3.ram_protect);
@@ -203,6 +234,7 @@ pub fn load_state(nes: &mut Nes, data: &[u8]) -> Result<(), String> {
         cpu.pc = r.u16()?;
         cpu.cycles = r.u64()?;
         cpu.nmi_pending = r.bool()?;
+        cpu.irq_pending = r.bool()?;
         cpu.irq_line = r.bool()?;
         cpu.nmi_count = r.u64()?;
         cpu.irq_count = r.u64()?;
@@ -210,9 +242,11 @@ pub fn load_state(nes: &mut Nes, data: &[u8]) -> Result<(), String> {
     // ---- 总线 ----
     r.bytes_into(&mut nes.bus.ram)?;
     nes.bus.open_bus = r.u8()?;
-    nes.bus.dma_stall = r.u32()?;
     nes.bus.nmi_pending = r.bool()?;
-    nes.delayed_nmi = r.bool()?;
+    nes.bus.cycles = r.u64()?;
+    let has_dma = r.bool()?;
+    let dma_page = r.u8()?;
+    nes.bus.oam_dma_page = if has_dma { Some(dma_page) } else { None };
     nes.total_cycles = r.u64()?;
     for c in nes.bus.ctrl.iter_mut() {
         c.buttons = r.u8()?;
@@ -232,6 +266,10 @@ pub fn load_state(nes: &mut Nes, data: &[u8]) -> Result<(), String> {
         p.w = r.bool()?;
         p.read_buffer = r.u8()?;
         p.io_db = r.u8()?;
+        for t in p.io_db_time.iter_mut() {
+            *t = r.u64()?;
+        }
+        p.total_dots = r.u64()?;
         p.vram = r.bytes()?;
         let pal = r.bytes()?;
         p.palette = [0u8; 32];
@@ -258,7 +296,19 @@ pub fn load_state(nes: &mut Nes, data: &[u8]) -> Result<(), String> {
             s.is_zero = r.bool()?;
         }
         p.sprite_count = r.u8()?;
+        r.bytes_into(&mut p.secondary_oam)?;
+        p.sec_oam_addr = r.u16()?;
+        p.eval_addr_h = r.u8()?;
+        p.eval_addr_l = r.u8()?;
+        p.eval_in_range = r.bool()?;
+        p.eval_copy_done = r.bool()?;
+        p.eval_sprite0 = r.bool()?;
+        p.eval_bug_cnt = r.u8()?;
+        p.oam_read_buf = r.u8()?;
         p.nmi_output = r.bool()?;
+        p.vbl_suppress = r.bool()?;
+        p.nmi_countdown = r.u8()?;
+        p.rendering_prev = r.bool()?;
         p.frame_ready = r.bool()?;
         p.frames_rendered = r.u64()?;
     }
@@ -276,6 +326,11 @@ pub fn load_state(nes: &mut Nes, data: &[u8]) -> Result<(), String> {
         c.chr_bank = r.u8()?;
         c.m30_prg = r.u8()?;
         c.m30_chr = r.u8()?;
+        c.m28_sel = r.u8()?;
+        c.m28_chr = r.u8()?;
+        c.m28_inner = r.u8()?;
+        c.m28_mode = r.u8()?;
+        c.m28_outer = r.u8()?;
         c.m3.bank_select = r.u8()?;
         let banks = r.bytes()?;
         c.m3.banks = [0u8; 8];
